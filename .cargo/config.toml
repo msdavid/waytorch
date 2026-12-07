@@ -1,0 +1,4 @@
+# Release builds ship as one fully static binary (no glibc floor, no .so):
+#   cargo build --release --target x86_64-unknown-linux-musl
+[target.x86_64-unknown-linux-musl]
+rustflags = ["-C", "target-feature=+crt-static"]

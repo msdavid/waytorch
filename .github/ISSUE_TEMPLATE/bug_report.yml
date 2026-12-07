@@ -1,0 +1,41 @@
+name: Bug report
+description: Something does not work as described
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what you saw instead.
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: Command
+      placeholder: waytorch region
+  - type: input
+    id: version
+    attributes:
+      label: waytorch version
+      description: Output of `waytorch --version`.
+    validations:
+      required: true
+  - type: input
+    id: compositor
+    attributes:
+      label: Compositor and version
+      placeholder: Hyprland 0.57.1
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Distribution
+      placeholder: Arch Linux
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output or backtrace
+      description: Terminal output; for a crash, run again with `RUST_BACKTRACE=1`.
+      render: text
