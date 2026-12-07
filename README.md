@@ -11,7 +11,7 @@ One static binary. No GTK, no Qt, no fontconfig, no libxkbcommon, no grim or
 slurp, and no glibc version requirement: copy it onto any supported machine
 and it runs.
 
-![waytorch: drag a region of the screen, then mark it up with arrows, steps, a speech bubble, pixelation and text](docs/demo.gif)
+![waytorch: drag a region of the screen, then mark it up with arrows, text, speech bubbles, steps, shapes, the eyedropper and emoji](docs/demo.gif)
 
 - **Capture** a region, a window (its own pixels, even when covered), a
   monitor or every monitor; freeze the screen first, or wait a few seconds.
