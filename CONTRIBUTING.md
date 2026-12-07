@@ -39,8 +39,8 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 Editor changes can be checked without a display: the `preview` tests render
 the editor to PNG files when `WAYTORCH_PREVIEW` names a directory, for example
-`WAYTORCH_PREVIEW=/tmp/preview cargo test preview` (the `render_editor` and
-`readme_screenshot` renders need an `in.png` there to draw on).
+`WAYTORCH_PREVIEW=/tmp/preview cargo test preview` (the `render_editor`
+render needs an `in.png` there to draw on).
 
 The README's "Layout" section maps the source tree.
 

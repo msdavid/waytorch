@@ -44,45 +44,6 @@ mod preview {
     use crate::ui::{Button, Keysym, Scene, View};
 
     #[test]
-    /// The README's screenshot: `WAYTORCH_PREVIEW=dir cargo test readme_screenshot`
-    /// with `dir/in.png` a 1600×1000 capture of `waytorch config`.
-    fn readme_screenshot() {
-        let Ok(dir) = std::env::var("WAYTORCH_PREVIEW") else { return };
-        let img = tiny_skia::Pixmap::load_png(format!("{dir}/in.png")).expect("in.png");
-        let mut ed = Editor::new(img, 1.25, None, &crate::config::Config::default());
-        let (w, h) = (1280.0, 860.0);
-        ed.resized(w, h);
-        let mods = Mods::default();
-        // Strokes in image pixels.
-        let stroke = |ed: &mut Editor, k: char, a: Pt, b: Pt| {
-            ed.key(Keysym::from_char(k), None, mods);
-            press_drag(ed, a, b);
-        };
-        let type_in = |ed: &mut Editor, s: &str| {
-            for ch in s.chars() {
-                ed.key(Keysym::from_char(ch), Some(ch.to_string()), mods);
-            }
-            ed.commit_text();
-        };
-        stroke(&mut ed, 'r', (16.0, 92.0), (196.0, 146.0));
-        ed.set_color(2);
-        stroke(&mut ed, 'm', (232.0, 262.0), (536.0, 262.0));
-        ed.set_color(0);
-        ed.arrow = crate::config::ArrowKind::Tapered;
-        stroke(&mut ed, 'a', (900.0, 600.0), (560.0, 320.0));
-        stroke(&mut ed, 'n', (1640.0 / 2.0, 150.0), (760.0, 180.0));
-        stroke(&mut ed, 's', (960.0, 640.0), (960.0, 640.0));
-        type_in(&mut ed, "Tokens like %Y work here");
-        ed.key(Keysym::v, None, mods);
-        ed.selected = None;
-        ed.input(Input::Move { x: 1100.0, y: 700.0 }, mods);
-        let k = 1.25;
-        let mut px = tiny_skia::Pixmap::new((w * k) as u32, (h * k) as u32).unwrap();
-        ed.draw(&mut px.as_mut(), &View { scale: k, ..View::default() });
-        px.save_png(format!("{dir}/screenshot.png")).unwrap();
-    }
-
-    #[test]
     fn render_editor() {
         let Ok(dir) = std::env::var("WAYTORCH_PREVIEW") else { return };
         let img = tiny_skia::Pixmap::load_png(format!("{dir}/in.png")).expect("in.png");
