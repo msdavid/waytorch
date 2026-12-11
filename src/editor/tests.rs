@@ -1066,7 +1066,7 @@ mod text_handles {
 
 mod hints {
     use super::*;
-    use crate::ui::Keysym;
+    use crate::ui::{Button, Keysym};
 
     #[test]
     fn the_hint_follows_the_tool_the_mark_and_the_typing() {
@@ -1095,6 +1095,17 @@ mod hints {
         assert!((a - 0.5).abs() < 0.05, "half faded: {a}");
         ed.hint.as_mut().unwrap().1 -= HINT_FADE;
         assert!(ed.hint_now().is_none(), "gone");
+
+        click(&mut ed, (300.0, 300.0));
+        assert!(ed.hint_now().is_some_and(|(_, a)| a == 1.0), "a click brings it back");
+        ed.input(Input::Press { x: 300.0, y: 300.0, button: Button::Left }, Mods::default());
+        ed.input(Input::Move { x: 360.0, y: 340.0 }, Mods::default());
+        assert!(ed.hint_now().is_none(), "hidden while dragging");
+        ed.input(Input::Release { x: 360.0, y: 340.0, button: Button::Left }, Mods::default());
+        assert!(ed.hint_now().is_some(), "back after the drag");
+        ed.hint.as_mut().unwrap().1 -= HINT_FOR;
+        ed.input(Input::Scroll { x: 300.0, y: 300.0, steps: -1.0 }, Mods::default());
+        assert!(ed.hint_now().is_some(), "a scroll brings it back");
 
         ed.hints = false;
         ed.set_tool(Tool::Pencil);

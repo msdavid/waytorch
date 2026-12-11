@@ -520,8 +520,12 @@ impl Editor {
     }
 
     /// The hint to draw and how opaque, 0–1. A changed situation brings a
-    /// fresh hint, if hints are on.
+    /// fresh hint, if hints are on. A drag hides it, so it does not cover
+    /// the work.
     fn hint_now(&mut self) -> Option<(String, f32)> {
+        if !matches!(self.drag, Drag::None) {
+            return None;
+        }
         let text = self.hint_text();
         if self.hint.as_ref().is_none_or(|(t, _)| *t != text) {
             self.hint = self.hints.then(|| (text, Instant::now()));
@@ -530,6 +534,14 @@ impl Editor {
         let left = HINT_FOR.saturating_sub(at.elapsed());
         let alpha = (left.as_secs_f32() / HINT_FADE.as_secs_f32()).min(1.0);
         (alpha > 0.0).then(|| (text.clone(), alpha))
+    }
+
+    /// After each click, drag or scroll: show the hint again for its full
+    /// time, so a hint missed once comes back.
+    fn wake_hint(&mut self) {
+        if self.hints {
+            self.show_hint();
+        }
     }
 
     /// `?` or F1: show the hint again, even with hints off.
@@ -724,8 +736,13 @@ impl Scene for Editor {
                 self.mouse = (x, y);
                 self.press(x, y, button, mods)
             }
-            Input::Release { .. } => self.release(),
+            Input::Release { .. } => {
+                let flow = self.release();
+                self.wake_hint();
+                flow
+            }
             Input::Scroll { x, y, steps } => {
+                self.wake_hint();
                 if let Some(f) = self.fonts.as_mut().filter(|f| f.contains(x, y)) {
                     f.scroll(steps);
                 } else if let Some((Item::Opt(o @ (toolbar::Opt::Soft | toolbar::Opt::Noise)), _)) = self.toolbar.item_at(x, y, self.bar()) {

@@ -121,7 +121,8 @@ monitor, and Esc or right-click cancels.
 
 A faded line above the toolbar says what the tool in hand can do (Shift,
 the wheel, its handles, the bar at the right). It shows when the tool or the
-mark in hand changes and fades after a few seconds; press `?` or F1 to see it
+mark in hand changes, and again after each click, drag or wheel step. It
+fades after a few seconds and hides while you drag. Press `?` or F1 to see it
 again.
 
 Every mark is an object: pick it with the select tool (`V`) to move it, nudge
