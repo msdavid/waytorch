@@ -137,7 +137,7 @@ pub const EMOJI: &[(&str, &str, &[u8])] = &[
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use tiny_skia::{Pixmap, PixmapMut, PixmapPaint, Transform};
+use tiny_skia::{FilterQuality, Pixmap, PixmapMut, PixmapPaint, Transform};
 
 use crate::geom::Rect;
 use crate::ui::paint;
@@ -149,15 +149,23 @@ pub fn draw(px: &mut PixmapMut, index: usize, r: Rect, t: Transform) {
     thread_local! {
         static SPRITES: RefCell<HashMap<(usize, u32, u32), Option<Pixmap>>> = RefCell::new(HashMap::new());
     }
-    let (x, y) = (r.x as f32 * t.sx + t.tx, r.y as f32 * t.sy + t.ty);
-    let (w, h) = ((r.w as f32 * t.sx).round() as u32, (r.h as f32 * t.sy).round() as u32);
+    // The sprite is drawn at its size on screen, so it stays sharp.
+    let (w, h) = ((r.w as f32 * t.sx.hypot(t.ky)).round() as u32, (r.h as f32 * t.kx.hypot(t.sy)).round() as u32);
     SPRITES.with_borrow_mut(|c| {
         if c.len() > 512 {
             c.clear(); // a bound, not an LRU: the working set is small
         }
         let sprite = c.entry((index, w, h)).or_insert_with(|| rasterise(EMOJI.get(index)?.2, w, h));
-        if let Some(s) = sprite {
+        let Some(s) = sprite else { return };
+        if t.kx == 0.0 && t.ky == 0.0 {
+            // Upright: put the pixels on the screen's grid as they are.
+            let (x, y) = (r.x as f32 * t.sx + t.tx, r.y as f32 * t.sy + t.ty);
             px.draw_pixmap(x.round() as i32, y.round() as i32, s.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        } else {
+            // Turned: map the sprite onto the box through the whole transform.
+            let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
+            let at = t.pre_translate(r.x as f32, r.y as f32).pre_scale(r.w as f32 / w as f32, r.h as f32 / h as f32);
+            px.draw_pixmap(0, 0, s.as_ref(), &paint, at, None);
         }
     });
 }
@@ -226,6 +234,21 @@ mod tests {
             px.fill(tiny_skia::Color::TRANSPARENT);
             draw(&mut px.as_mut(), i, Rect::new(0.0, 0.0, 32.0, 32.0), Transform::identity());
             assert!(px.pixels().iter().any(|p| p.alpha() > 0), "{emoji} ({name}) drew nothing");
+        }
+    }
+
+    #[test]
+    fn a_turned_emoji_turns_in_place() {
+        // An emoji with a 32 px box at (40, 40), turned around its centre.
+        let r = Rect::new(40.0, 40.0, 32.0, 32.0);
+        for deg in [30.0, 90.0, 180.0] {
+            let mut px = tiny_skia::Pixmap::new(112, 112).unwrap();
+            draw(&mut px.as_mut(), 0, r, Transform::from_rotate_at(deg, 56.0, 56.0));
+            let drawn: Vec<(u32, u32)> = (0..112 * 112).filter(|&i| px.pixels()[i as usize].alpha() > 0).map(|i| (i % 112, i / 112)).collect();
+            assert!(!drawn.is_empty(), "{deg}°: drew nothing");
+            let mid = |v: Vec<u32>| (*v.iter().min().unwrap() + *v.iter().max().unwrap()) as f64 / 2.0;
+            let (cx, cy) = (mid(drawn.iter().map(|p| p.0).collect()), mid(drawn.iter().map(|p| p.1).collect()));
+            assert!((cx - 56.0).abs() < 4.0 && (cy - 56.0).abs() < 4.0, "{deg}°: drawn round ({cx}, {cy}), not its box's centre");
         }
     }
 
