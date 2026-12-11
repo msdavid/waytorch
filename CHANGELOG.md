@@ -8,6 +8,13 @@ release (0.x.0) may change command-line flags or settings keys; patch releases
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-11
+
+### Fixed
+
+- A turned emoji now turns in place. Before, it stayed upright and moved
+  away from its handles.
+
 ## [0.2.0] - 2026-12-11
 
 ### Added
@@ -62,6 +69,7 @@ First public release.
 - One static x86_64 Linux binary with no runtime library requirements.
 - Released under the MIT licence.
 
-[Unreleased]: https://github.com/msdavid/waytorch/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/msdavid/waytorch/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/msdavid/waytorch/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/msdavid/waytorch/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/msdavid/waytorch/releases/tag/v0.1.0
