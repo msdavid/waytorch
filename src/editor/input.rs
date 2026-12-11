@@ -15,6 +15,10 @@ const CLICK: f64 = 3.0;
 /// How close (logical px) the pointer must be to grab a handle.
 const HANDLE_REACH: f64 = 10.0;
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+/// How far (logical px) the turning handle stands above an object.
+const ROTATE_GAP: f64 = 26.0;
+/// Shift turns in steps of this many degrees.
+const ROTATE_STEP: f64 = 15.0;
 /// Esc a second time within this closes without copying.
 const CONFIRM_FOR: Duration = Duration::from_secs(3);
 
@@ -40,8 +44,27 @@ impl Editor {
         v
     }
 
+    /// Object `idx`'s handles, with the turning handle if it is selected.
+    pub(super) fn handles_of(&self, idx: usize) -> Vec<(Handle, Pt)> {
+        let o = &self.doc.state.objects[idx];
+        let mut v = o.handles();
+        // A text's corners sit on the box drawn round it, clear of the letters.
+        if let (Shape::Text { bubble: None, .. }, Some(r)) = (&o.shape, o.text_area()) {
+            let r = r.inflate(self.img_len(super::render::TEXT_BOX_PAD));
+            for (h, p) in &mut v {
+                if let Handle::Box(sx, sy) = *h {
+                    *p = o.world((doc::side(r.x, r.right(), sx), doc::side(r.y, r.bottom(), sy)));
+                }
+            }
+        }
+        if Some(idx) == self.selected {
+            v.extend(o.rotate_handle(self.img_len(ROTATE_GAP)).map(|p| (Handle::Rotate, p)));
+        }
+        v
+    }
+
     fn handle_at(&self, x: f64, y: f64) -> Option<(usize, Handle)> {
-        self.with_handles().into_iter().find_map(|i| Some((i, self.handle_near(self.doc.state.objects.get(i)?.handles(), x, y)?)))
+        self.with_handles().into_iter().find_map(|i| Some((i, self.handle_near(self.handles_of(i), x, y)?)))
     }
 
     fn crop_handle_at(&self, x: f64, y: f64) -> Option<Handle> {
@@ -107,7 +130,18 @@ impl Editor {
         }
         if let Some((idx, handle)) = self.handle_at(x, y) {
             self.doc.checkpoint();
-            self.drag = Drag::Handle { idx, handle, start: self.doc.state.objects[idx].clone() };
+            if handle == Handle::Rotate {
+                // A double-click on the turning handle stands the object straight.
+                let double = self.last_click.is_some_and(|(j, t)| j == idx && t.elapsed() < DOUBLE_CLICK);
+                self.last_click = Some((idx, Instant::now()));
+                if double {
+                    self.doc.state.objects[idx].angle = 0.0;
+                    return Flow::RedrawAll;
+                }
+            }
+            let start = self.doc.state.objects[idx].clone();
+            let grab = start.handles().into_iter().find(|(h, _)| *h == handle).map_or((0.0, 0.0), |(_, hp)| (p.0 - hp.0, p.1 - hp.1));
+            self.drag = Drag::Handle { idx, handle, start, from: p, grab };
             return Flow::RedrawAll;
         }
         if self.tool == Tool::Crop {
@@ -224,17 +258,27 @@ impl Editor {
                 self.doc.state.objects[*idx].translate(p.0 - from.0, p.1 - from.1);
                 *from = p;
             }
-            Drag::Handle { idx, handle, start } => {
+            Drag::Handle { idx, handle: Handle::Rotate, start, from, .. } => {
+                let c = start.pivot();
+                let bearing = |q: Pt| (q.0 - c.0).atan2(c.1 - q.1).to_degrees();
+                let mut a = start.angle + bearing(p) - bearing(*from);
+                if mods.shift {
+                    a = (a / ROTATE_STEP).round() * ROTATE_STEP;
+                }
+                self.doc.state.objects[*idx].angle = a.rem_euclid(360.0);
+            }
+            Drag::Handle { idx, handle, start, grab, .. } => {
+                let p = (p.0 - grab.0, p.1 - grab.1);
                 let q = if mods.shift { snap_angle(start, *handle, p) } else { p };
                 let start = start.clone();
                 self.doc.state.objects[*idx].drag_handle(&start, *handle, q.0, q.1);
             }
             Drag::Crop { start } => {
-                self.doc.state.crop = Rect::from_points(*start, p).intersect(&self.doc.image_rect());
+                self.doc.state.crop = self.doc.crop_limit(Rect::from_points(*start, p));
             }
             Drag::CropHandle { handle: Handle::Box(sx, sy), start } => {
                 let r = doc::drag_box(*start, *sx, *sy, p.0, p.1, false);
-                self.doc.state.crop = r.intersect(&self.doc.image_rect());
+                self.doc.state.crop = self.doc.crop_limit(r);
             }
             Drag::CropHandle { .. } => {}
             Drag::CloneSource { start, r } => *r = Rect::from_points(*start, if mods.shift { crate::geom::square_to(*start, p) } else { p }),
@@ -294,6 +338,7 @@ impl Editor {
         let Shape::Text { bubble, .. } = &o.shape else { return false };
         let Some(r) = o.text_area() else { return false };
         let band = if bubble.is_some() { 0.0 } else { self.img_len(5.0) };
+        let p = o.local(p);
         r.inflate(-band).contains(p.0, p.1)
     }
 
@@ -304,10 +349,11 @@ impl Editor {
         self.drag = Drag::Move { idx: i, from: p, moved: false };
     }
 
-    /// Commit a new object. It stays unselected, so a fresh mark looks
-    /// finished, unless it is a picture or emoji the user still has to place.
+    /// Commit a new object, selected: the tool in hand can reshape, move or
+    /// restyle it at once, and a press elsewhere draws the next one. Freehand
+    /// strokes stay unselected, as the next stroke often starts on the last.
     pub(super) fn add_object(&mut self, obj: Object) {
-        let select = obj.shape.keeps_aspect();
+        let select = !matches!(obj.shape, Shape::Pencil(_) | Shape::Marker(_));
         self.doc.checkpoint();
         self.doc.state.objects.push(obj);
         if select {
@@ -323,8 +369,7 @@ impl Editor {
         }
         let image = self.doc.cut(r)?;
         let off = self.img_len(24.0);
-        let mut obj = self.new_object(Shape::Image { r: r.translate(off, off), image, framed: true });
-        obj.size = 0.0;
+        let obj = self.new_object(Shape::Image { r: r.translate(off, off), image, framed: true });
         self.show_toast("Copied the region: drag it into place".into());
         Some(obj)
     }
@@ -408,6 +453,8 @@ impl Editor {
         match sym {
             Keysym::c | Keysym::C if ctrl => return self.export(false),
             Keysym::s | Keysym::S if ctrl => return self.export(true),
+            // Enter while cropping applies the crop: back to the tool before.
+            Keysym::Return | Keysym::KP_Enter if self.tool == Tool::Crop => self.set_tool(self.prev_tool),
             Keysym::Return | Keysym::KP_Enter => return self.export(self.after.enter == EnterAction::Save),
             Keysym::z | Keysym::Z if ctrl => self.undo(mods.shift),
             Keysym::y | Keysym::Y if ctrl => self.undo(true),
@@ -440,6 +487,7 @@ impl Editor {
             Keysym::Page_Down | Keysym::KP_Page_Down => self.restack(false, false),
             Keysym::Home | Keysym::KP_Home => self.restack(true, true),
             Keysym::End | Keysym::KP_End => self.restack(false, true),
+            Keysym::F1 | Keysym::question => self.show_hint(),
             Keysym::bracketleft => self.change_size(-1.0),
             Keysym::bracketright => self.change_size(1.0),
             Keysym::Left | Keysym::Right | Keysym::Up | Keysym::Down => {
@@ -523,7 +571,7 @@ fn handle_cursor(h: Handle) -> Cursor {
         Handle::Box(_, 0) => Cursor::EwResize,
         Handle::Box(sx, sy) if sx == sy => Cursor::NwseResize,
         Handle::Box(..) => Cursor::NeswResize,
-        Handle::End(_) | Handle::Tip | Handle::Bend => Cursor::Move,
+        Handle::End(_) | Handle::Tip | Handle::Bend | Handle::Rotate => Cursor::Move,
     }
 }
 

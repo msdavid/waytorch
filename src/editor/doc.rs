@@ -3,11 +3,12 @@
 
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use tiny_skia::{Color, FilterQuality, LineCap, LineJoin, Paint, Path, PathBuilder, Pattern, Pixmap, PixmapMut, PixmapPaint, SpreadMode, Stroke, Transform};
 
-use crate::config::{ArrowKind, TextLook};
+use super::canvas::Edges;
+use crate::config::{ArrowKind, Expand, TextLook};
 use crate::geom::Rect;
 use crate::ui::paint::{self, fill, stroke};
 use crate::ui::text::{self, Weight};
@@ -52,7 +53,8 @@ pub enum Shape {
     },
     Pixelate(Rect),
     /// A picture drawn to fill `r`: a copy of part of the screenshot
-    /// (`framed`, so it reads apart from its source) or an imported image.
+    /// (`framed`: outlined while selected, so it reads apart from its source)
+    /// or an imported image. The object's size is a border; 0 draws none.
     Image {
         r: Rect,
         image: Arc<Pixmap>,
@@ -76,6 +78,13 @@ impl Shape {
     pub fn outlined_when_selected(&self) -> bool {
         matches!(self, Shape::Image { framed: true, .. })
     }
+
+    /// Shapes that can turn (a turned clone's pixels blur a little). Not
+    /// lines and arrows, which point already, nor bubbles, steps and
+    /// pixelation, which stay square to the screen.
+    pub fn rotates(&self) -> bool {
+        matches!(self, Shape::Rect { .. } | Shape::Ellipse { .. } | Shape::Image { .. } | Shape::Emoji { .. } | Shape::Text { bubble: None, .. })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -84,6 +93,9 @@ pub struct Object {
     pub color: Color,
     /// Stroke width, or font size for text, or bubble radius for counters.
     pub size: f64,
+    /// Degrees, clockwise on screen, around [`Object::pivot`]. The shape's
+    /// own coordinates stay unturned. Only shapes that [`Shape::rotates`].
+    pub angle: f64,
 }
 
 /// What dragging a handle changes.
@@ -93,6 +105,8 @@ pub enum Handle {
     End(u8),
     /// Box corner/edge: x side (-1 left, 0 none, 1 right) and y side.
     Box(i8, i8),
+    /// Turns the object; it stands above it.
+    Rotate,
     /// Where a counter's tail points.
     Tip,
     /// The middle of a curved arrow.
@@ -100,8 +114,38 @@ pub enum Handle {
 }
 
 impl Object {
-    /// Tight bounds in image pixels, including stroke width.
+    /// What the object turns around: a box's centre, or where a text
+    /// starts, so typing does not move it.
+    pub fn pivot(&self) -> Pt {
+        match &self.shape {
+            Shape::Text { pos, .. } => *pos,
+            s => box_rect(s).map_or((0.0, 0.0), |r| r.center()),
+        }
+    }
+
+    /// Image point `p` in the object's own, unturned coordinates.
+    pub fn local(&self, p: Pt) -> Pt {
+        if self.angle == 0.0 { p } else { turn(p, self.pivot(), -self.angle) }
+    }
+
+    /// A point in the object's own coordinates, on the image.
+    pub fn world(&self, p: Pt) -> Pt {
+        if self.angle == 0.0 { p } else { turn(p, self.pivot(), self.angle) }
+    }
+
+    /// Bounds in image pixels, including stroke width; around the turned
+    /// object if it is turned.
     pub fn bounds(&self) -> Rect {
+        let r = self.local_bounds();
+        if self.angle == 0.0 {
+            return r;
+        }
+        let pts = [(r.x, r.y), (r.right(), r.y), (r.x, r.bottom()), (r.right(), r.bottom())].map(|p| self.world(p));
+        points_bounds(&pts)
+    }
+
+    /// Bounds in the object's own, unturned coordinates.
+    pub fn local_bounds(&self) -> Rect {
         let pad = self.size / 2.0;
         match &self.shape {
             Shape::Pencil(p) | Shape::Marker(p) => points_bounds(p).inflate(pad),
@@ -130,11 +174,13 @@ impl Object {
                 let r = self.size * (reach + OUTLINE);
                 Rect::new(c.0 - r, c.1 - r, r * 2.0, r * 2.0)
             }
-            Shape::Pixelate(r) | Shape::Image { r, .. } | Shape::Emoji { r, .. } => *r,
+            Shape::Image { r, .. } => r.inflate(self.size / 2.0),
+            Shape::Pixelate(r) | Shape::Emoji { r, .. } => *r,
         }
     }
 
-    /// Where a text's letters sit; None for other objects.
+    /// Where a text's letters sit, in its own coordinates; None for other
+    /// objects.
     pub fn text_area(&self) -> Option<Rect> {
         match &self.shape {
             Shape::Text { pos, text, look, .. } => Some(text_rect(*pos, text, self.size, look)),
@@ -152,6 +198,7 @@ impl Object {
 
     /// Whether (x, y) touches the object; `slop` is extra reach in image px.
     pub fn hit(&self, x: f64, y: f64, slop: f64) -> bool {
+        let (x, y) = self.local((x, y));
         let reach = self.size / 2.0 + slop;
         match &self.shape {
             Shape::Pencil(p) | Shape::Marker(p) => p.windows(2).any(|w| seg_dist((x, y), w[0], w[1]) <= reach) || p.first().is_some_and(|q| dist((x, y), *q) <= reach),
@@ -179,7 +226,7 @@ impl Object {
                 if *filled { d <= 1.0 + slop / rx.min(ry) } else { (d - 1.0).abs() * rx.min(ry) <= reach }
             }
             Shape::Counter { c, tail, .. } => dist((x, y), *c) <= self.size + slop || tail.is_some_and(|t| seg_dist((x, y), *c, t.tip(*c, self.size)) <= self.size * 0.3 + slop),
-            _ => self.bounds().inflate(slop).contains(x, y),
+            _ => self.local_bounds().inflate(slop).contains(x, y),
         }
     }
 
@@ -220,13 +267,57 @@ impl Object {
                 let bx = self.bubble_box().expect("a bubble");
                 vec![(Handle::Tip, b.tip(bx).unwrap_or((bx.x + self.size, bx.bottom())))]
             }
-            s => box_rect(s).map(box_handles).unwrap_or_default(),
+            // Plain text: its corners scale the font.
+            Shape::Text { bubble: None, .. } => {
+                let r = self.text_area().expect("text");
+                box_handles(r).into_iter().filter(|(h, _)| matches!(h, Handle::Box(sx, sy) if *sx != 0 && *sy != 0)).map(|(h, p)| (h, self.world(p))).collect()
+            }
+            s => box_rect(s).map(box_handles).unwrap_or_default().into_iter().map(|(h, p)| (h, self.world(p))).collect(),
         }
+    }
+
+    /// A plain text's corner dragged to (x, y): the font size that fits and
+    /// where the text then starts, with the opposite corner held still.
+    fn scaled_text(&self, sx: i8, sy: i8, x: f64, y: f64) -> Option<(Pt, f64)> {
+        let (Shape::Text { pos, .. }, Some(r0)) = (&self.shape, self.text_area()) else { return None };
+        let (lx, ly) = self.local((x, y));
+        let r = drag_box(r0, sx, sy, lx, ly, true);
+        if r0.h <= 0.0 || r.h <= 0.0 {
+            return None;
+        }
+        let size = (self.size * r.h / r0.h).clamp(TEXT_MIN, TEXT_MAX);
+        let k = size / self.size;
+        let held = (side(r0.x, r0.right(), -sx), side(r0.y, r0.bottom(), -sy));
+        let mut at = (held.0 + (pos.0 - held.0) * k, held.1 + (pos.1 - held.1) * k);
+        if self.angle != 0.0 {
+            // Text turns round where it starts, which just moved: shift it
+            // so the held corner stays where it was on screen.
+            let (was, now) = (self.world(held), turn(held, at, self.angle));
+            at = (at.0 + was.0 - now.0, at.1 + was.1 - now.1);
+        }
+        Some((at, size))
+    }
+
+    /// Where the turning handle of a selected object stands: `gap` image px
+    /// above the middle of its top. None if it cannot turn.
+    pub fn rotate_handle(&self, gap: f64) -> Option<Pt> {
+        if !self.shape.rotates() {
+            return None;
+        }
+        let r = self.local_bounds();
+        Some(self.world((r.center().0, r.y - gap)))
     }
 
     /// Move a handle to (x, y). `start` is the object as it was when the drag
     /// began, so the opposite side stays put.
     pub fn drag_handle(&mut self, start: &Object, h: Handle, x: f64, y: f64) {
+        if let (Shape::Text { bubble: None, .. }, Handle::Box(sx, sy)) = (&start.shape, h) {
+            if let (Some((at, size)), Shape::Text { pos, .. }) = (start.scaled_text(sx, sy, x, y), &mut self.shape) {
+                *pos = at;
+                self.size = size;
+            }
+            return;
+        }
         let size = self.size;
         let bubble_box = if h == Handle::Tip { self.bubble_box() } else { None };
         match (&mut self.shape, &start.shape, h) {
@@ -246,7 +337,16 @@ impl Object {
             }
             (shape, start_shape, Handle::Box(sx, sy)) => {
                 let Some(r0) = box_rect(start_shape) else { return };
-                let r = drag_box(r0, sx, sy, x, y, shape.keeps_aspect());
+                let (lx, ly) = start.local((x, y));
+                let mut r = drag_box(r0, sx, sy, lx, ly, shape.keeps_aspect());
+                if start.angle != 0.0 {
+                    // A turned box turns round its new centre: shift it so
+                    // the side held still stays where it was on screen.
+                    let held = |r: Rect| (side(r.x, r.right(), -sx), side(r.y, r.bottom(), -sy));
+                    let was = start.world(held(r0));
+                    let now = turn(held(r), r.center(), start.angle);
+                    r = r.translate(was.0 - now.0, was.1 - now.1);
+                }
                 if let Some(target) = box_rect_mut(shape) {
                     *target = r;
                 }
@@ -267,6 +367,7 @@ impl Object {
         let rect = |h: &mut dyn Hasher, r: Rect| [r.x, r.y, r.w, r.h].into_iter().for_each(|v| f(h, v));
         std::mem::discriminant(&self.shape).hash(h);
         f(h, self.size);
+        f(h, self.angle);
         [self.color.red(), self.color.green(), self.color.blue(), self.color.alpha()].into_iter().for_each(|c| h.write_u32(c.to_bits()));
         match &self.shape {
             Shape::Pencil(p) | Shape::Marker(p) => p.iter().for_each(|&q| pt(h, q)),
@@ -311,8 +412,16 @@ impl Object {
     /// Paint onto `px`; `t` maps image pixels to `px` pixels. `base` is the
     /// screenshot, which pixelation samples.
     pub fn render(&self, px: &mut PixmapMut, t: Transform, base: &Pixmap) {
+        let t = if self.angle == 0.0 {
+            t
+        } else {
+            let (cx, cy) = self.pivot();
+            t.pre_rotate_at(self.angle as f32, cx as f32, cy as f32)
+        };
+        // Blending in keeps to the screen's pixel grid; turned text cannot.
         if let Shape::Text { look, .. } = &self.shape
             && look.blends()
+            && self.angle == 0.0
         {
             return super::blend::draw(self, px, t, base);
         }
@@ -390,16 +499,15 @@ impl Object {
                     px.fill_rect(rect, &Paint { shader, ..Paint::default() }, t, None);
                 }
             }
-            Shape::Image { r, image, framed } => {
+            Shape::Image { r, image, .. } => {
                 let sx = r.w as f32 / image.width() as f32;
                 let sy = r.h as f32 / image.height() as f32;
                 let tt = t.pre_translate(r.x as f32, r.y as f32).pre_scale(sx, sy);
                 let paint = PixmapPaint { quality: FilterQuality::Bicubic, ..Default::default() };
                 px.draw_pixmap(0, 0, image.as_ref().as_ref(), &paint, tt, None);
-                // A hairline so a copy reads as a separate piece.
-                if let Some(p) = r.to_skia().filter(|_| *framed).map(PathBuilder::from_rect) {
-                    let s = Stroke { width: 1.0, ..Stroke::default() };
-                    px.stroke_path(&p, &paint::paint(Color::from_rgba8(0, 0, 0, 90)), &s, t, None);
+                // A border only when the size control gives it one.
+                if self.size > 0.0 {
+                    stroke_join(px, r.to_skia().map(PathBuilder::from_rect), color, w, t);
                 }
             }
             Shape::Emoji { r, index } => super::emoji::draw(px, *index, *r, t),
@@ -797,6 +905,27 @@ fn points_bounds(p: &[Pt]) -> Rect {
     if p.is_empty() { Rect::default() } else { Rect::from_points((x0, y0), (x1, y1)) }
 }
 
+/// `p` turned `deg` degrees clockwise (on screen) around `c`, as
+/// tiny-skia's rotation turns it.
+pub fn turn(p: Pt, c: Pt, deg: f64) -> Pt {
+    let (s, k) = deg.to_radians().sin_cos();
+    let (dx, dy) = (p.0 - c.0, p.1 - c.1);
+    (c.0 + dx * k - dy * s, c.1 + dx * s + dy * k)
+}
+
+/// `lo` for side -1, `hi` for 1, the middle for 0.
+pub(super) fn side(lo: f64, hi: f64, s: i8) -> f64 {
+    match s {
+        ..0 => lo,
+        0 => (lo + hi) / 2.0,
+        _ => hi,
+    }
+}
+
+/// The font sizes a text's corner handles can reach, image px.
+const TEXT_MIN: f64 = 4.0;
+const TEXT_MAX: f64 = 400.0;
+
 pub fn dist(a: Pt, b: Pt) -> f64 {
     ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
 }
@@ -873,13 +1002,18 @@ fn stroke_join(px: &mut PixmapMut, path: Option<Path>, c: Color, w: f32, t: Tran
 #[derive(Clone, Default)]
 pub struct State {
     pub objects: Vec<Object>,
-    /// Export only this part of the image (image pixels).
+    /// Export only this part of the image (image pixels). It may reach past
+    /// the screenshot: that grows the canvas.
     pub crop: Option<Rect>,
+    /// What fills the canvas past the screenshot.
+    pub expand: Expand,
 }
 
 #[derive(Clone)]
 pub struct Document {
     base: Pixmap,
+    /// The screenshot's edge colours, read when first needed.
+    edges: OnceLock<Edges>,
     pub state: State,
     undo: VecDeque<State>,
     redo: Vec<State>,
@@ -888,8 +1022,9 @@ pub struct Document {
 const UNDO_LIMIT: usize = 200;
 
 impl Document {
-    pub fn new(base: Pixmap) -> Self {
-        Document { base, state: State::default(), undo: VecDeque::new(), redo: Vec::new() }
+    pub fn new(base: Pixmap, expand: Expand) -> Self {
+        let state = State { expand, ..State::default() };
+        Document { base, edges: OnceLock::new(), state, undo: VecDeque::new(), redo: Vec::new() }
     }
 
     /// The screenshot (or opened file) under the objects.
@@ -981,22 +1116,42 @@ impl Document {
         Rect::new(0.0, 0.0, self.base().width() as f64, self.base().height() as f64)
     }
 
-    /// The final picture: screenshot, objects, crop.
-    pub fn flatten(&self) -> Option<Pixmap> {
-        let mut full = self.base().clone();
-        {
-            let mut px = full.as_mut();
-            for o in &self.state.objects {
-                o.render(&mut px, Transform::identity(), self.base());
+    pub fn edges(&self) -> &Edges {
+        self.edges.get_or_init(|| Edges::of(&self.base))
+    }
+
+    /// What copy and save produce, in image pixels: the crop in whole pixels,
+    /// else the screenshot.
+    pub fn canvas(&self) -> Rect {
+        match self.state.crop {
+            Some(c) => {
+                let (x, y) = (c.x.round(), c.y.round());
+                Rect::new(x, y, (c.right().round() - x).max(1.0), (c.bottom().round() - y).max(1.0))
             }
+            None => self.image_rect(),
         }
-        let crop = match self.state.crop.and_then(|c| c.intersect(&self.image_rect())) {
-            Some(c) => c,
-            None => return Some(full),
-        };
-        let (x, y) = (crop.x.round() as i32, crop.y.round() as i32);
-        let (w, h) = (crop.w.round().max(1.0) as u32, crop.h.round().max(1.0) as u32);
-        crop_pixmap(&full, x, y, w, h)
+    }
+
+    /// Hold a crop to the screenshot grown by half its longer side each way.
+    pub fn crop_limit(&self, r: Rect) -> Option<Rect> {
+        let img = self.image_rect();
+        r.intersect(&img.inflate(img.w.max(img.h) / 2.0))
+    }
+
+    /// The final picture: the canvas with the screenshot and the objects.
+    pub fn flatten(&self) -> Option<Pixmap> {
+        let c = self.canvas();
+        let mut out = Pixmap::new(c.w as u32, c.h as u32)?;
+        let t = Transform::from_translate(-c.x as f32, -c.y as f32);
+        let mut px = out.as_mut();
+        if self.state.expand == Expand::Edge && super::canvas::grown(c, self.image_rect()) {
+            super::canvas::paint_edges(&mut px, c, self.image_rect(), self.edges(), t);
+        }
+        px.draw_pixmap(-c.x as i32, -c.y as i32, self.base.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        for o in &self.state.objects {
+            o.render(&mut px, t, &self.base);
+        }
+        Some(out)
     }
 
     /// Copy part of the screenshot (no annotations) for a region clone.
@@ -1012,7 +1167,7 @@ mod tests {
     use super::*;
 
     fn obj(shape: Shape) -> Object {
-        Object { shape, color: Color::BLACK, size: 4.0 }
+        Object { shape, color: Color::BLACK, size: 4.0, angle: 0.0 }
     }
 
     #[test]
@@ -1056,7 +1211,7 @@ mod tests {
 
     #[test]
     fn undo_redo_round_trip() {
-        let mut d = Document::new(Pixmap::new(4, 4).unwrap());
+        let mut d = Document::new(Pixmap::new(4, 4).unwrap(), Expand::Edge);
         d.checkpoint();
         d.state.objects.push(obj(Shape::Counter { c: (1.0, 1.0), n: 1, tail: None }));
         assert_eq!(d.next_counter(), 2);
@@ -1069,7 +1224,7 @@ mod tests {
 
     #[test]
     fn flatten_applies_crop() {
-        let mut d = Document::new(Pixmap::new(100, 50).unwrap());
+        let mut d = Document::new(Pixmap::new(100, 50).unwrap(), Expand::Edge);
         d.state.crop = Some(Rect::new(10.0, 10.0, 30.0, 20.0));
         let out = d.flatten().unwrap();
         assert_eq!((out.width(), out.height()), (30, 20));
@@ -1093,7 +1248,7 @@ mod tests {
     /// Three filled squares: A and C overlap B but not each other, D sits apart.
     fn stack() -> Document {
         let sq = |x: f64| obj(Shape::Rect { r: Rect::new(x, 0.0, 20.0, 20.0), filled: true });
-        let mut d = Document::new(Pixmap::new(200, 50).unwrap());
+        let mut d = Document::new(Pixmap::new(200, 50).unwrap(), Expand::Edge);
         d.state.objects = vec![sq(0.0), sq(10.0), sq(25.0), sq(100.0)];
         d
     }
@@ -1146,6 +1301,7 @@ mod arrow_preview {
                 shape: super::Shape::Arrow { a: (40.0, y), b: (820.0, y), kind: crate::config::ArrowKind::Plain, bend: 0.0 },
                 color: tiny_skia::Color::from_rgba8(255, 59, 48, 255),
                 size,
+                angle: 0.0,
             };
             let base = px.clone();
             o.render(&mut px.as_mut(), tiny_skia::Transform::identity(), &base);

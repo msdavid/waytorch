@@ -4,6 +4,7 @@
 use tiny_skia::Transform;
 
 use super::doc::Pt;
+use super::tool::Tool;
 use super::{Editor, MARGIN, toolbar};
 use crate::geom::Rect;
 
@@ -13,21 +14,28 @@ impl Editor {
         Rect::new(MARGIN, MARGIN, (self.win.0 - MARGIN * 2.0).max(1.0), (self.win.1 - MARGIN - bottom).max(1.0))
     }
 
+    /// What the view frames, in image px: the canvas as copy and save will
+    /// have it, or while cropping, the screenshot and whatever the canvas had
+    /// grown to when the crop tool was picked (so the view holds still
+    /// while the crop is dragged).
+    pub(super) fn framed(&self) -> Rect {
+        if self.tool == Tool::Crop { self.crop_frame } else { self.doc.canvas() }
+    }
+
     /// Logical pixels per image pixel.
     pub(super) fn view_scale(&self) -> f64 {
         let area = self.canvas_area();
-        let (iw, ih) = (self.doc.base().width() as f64, self.doc.base().height() as f64);
-        let fit = (area.w / iw).min(area.h / ih).min(1.0 / self.img_scale);
+        let f = self.framed();
+        let fit = (area.w / f.w).min(area.h / f.h).min(1.0 / self.img_scale);
         self.zoom.map_or(fit, |z| z / self.img_scale)
     }
 
-    /// Image (0,0) in scene coordinates.
+    /// Image (0,0) in scene coordinates: the framed area is centred.
     fn view_origin(&self) -> (f64, f64) {
         let s = self.view_scale();
-        let area = self.canvas_area();
-        let (w, h) = (self.doc.base().width() as f64 * s, self.doc.base().height() as f64 * s);
-        let (cx, cy) = area.center();
-        (cx - w / 2.0 + self.pan.0, cy - h / 2.0 + self.pan.1)
+        let (cx, cy) = self.canvas_area().center();
+        let (fx, fy) = self.framed().center();
+        (cx - fx * s + self.pan.0, cy - fy * s + self.pan.1)
     }
 
     pub(super) fn to_image(&self, x: f64, y: f64) -> Pt {

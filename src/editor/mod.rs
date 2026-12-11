@@ -10,6 +10,7 @@
 //! `render`, the image↔window mapping in `view`, per-tool rules in `tool`.
 
 mod blend;
+mod canvas;
 mod doc;
 mod emoji;
 mod fonts;
@@ -23,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crate::config::{After, ArrowKind, Config, Rgb, Save, TextLook};
+use crate::config::{After, ArrowKind, Config, Expand, Rgb, Save, TextLook};
 use crate::geom::Rect;
 use crate::ui::{Cursor, Flow, Input, Mods, Scene, View};
 use doc::{Document, Handle, Object, Pt, Shape};
@@ -36,6 +37,9 @@ const MARGIN: f64 = 24.0;
 const TOOLTIP_DELAY: Duration = Duration::from_millis(350);
 const TOAST_FOR: Duration = Duration::from_millis(1800);
 const CARET_BLINK: Duration = Duration::from_millis(530);
+/// A hint stays this long, then fades out over the last second.
+const HINT_FOR: Duration = Duration::from_secs(6);
+const HINT_FADE: Duration = Duration::from_secs(1);
 
 enum Drag {
     None,
@@ -59,6 +63,11 @@ enum Drag {
         idx: usize,
         handle: Handle,
         start: Object,
+        /// Where the press was, image px: turning follows the pointer from there.
+        from: Pt,
+        /// The press point less the handle's own point, so a press off the
+        /// handle's centre (or on a text's box) does not jump.
+        grab: Pt,
     },
     Crop {
         start: Pt,
@@ -124,6 +133,14 @@ pub struct Editor {
     exported: Option<u64>,
     /// The file dialog, clipboard or screen picker, running off the event loop.
     fetching: Option<mpsc::Receiver<Fetched>>,
+    /// The tool to go back to when a crop is applied.
+    prev_tool: Tool,
+    /// What the view frames while cropping; see `framed`.
+    crop_frame: Rect,
+    /// Whether hints show by themselves when the situation changes.
+    hints: bool,
+    /// The hint showing and since when; None once it has faded or is off.
+    hint: Option<(String, Instant)>,
 }
 
 /// `waytorch` itself in its quiet pick mode. A separate process because
@@ -148,8 +165,9 @@ impl Editor {
         // or a saved font needs them.
         std::thread::spawn(crate::ui::text::families);
         let e = &cfg.editor;
+        let (image_w, image_h) = (image.width() as f64, image.height() as f64);
         Editor {
-            doc: Document::new(image),
+            doc: Document::new(image, cfg.editor.expand),
             img_scale,
             save_target,
             save: cfg.save.clone(),
@@ -184,6 +202,10 @@ impl Editor {
             looks: (cfg.editor.text.clone(), cfg.editor.bubble.clone()),
             arrow: cfg.editor.arrow,
             fetching: None,
+            prev_tool: if e.tool == Tool::Crop { Tool::Select } else { e.tool },
+            crop_frame: Rect::new(0.0, 0.0, image_w, image_h),
+            hints: e.hints,
+            hint: None,
         }
     }
 
@@ -230,8 +252,17 @@ impl Editor {
         }
     }
 
+    /// Pick tool `t`. Picking the crop tool shows the whole screenshot to
+    /// crop; leaving it applies the crop: the view shows just the canvas.
     fn set_tool(&mut self, t: Tool) {
         self.commit_text();
+        if t == Tool::Crop && self.tool != Tool::Crop {
+            self.prev_tool = self.tool;
+            self.crop_frame = self.doc.image_rect().union(&self.doc.canvas());
+            self.fit();
+        } else if self.tool == Tool::Crop && t != Tool::Crop {
+            self.fit();
+        }
         self.tool = t;
         if t != Tool::Select {
             self.selected = None;
@@ -240,7 +271,7 @@ impl Editor {
 
     fn new_object(&self, shape: Shape) -> Object {
         let size = self.sizes[Tool::for_shape(&shape).index()] * self.img_scale;
-        Object { shape, color: self.current_color().color(), size }
+        Object { shape, color: self.current_color().color(), size, angle: 0.0 }
     }
 
     fn change_size(&mut self, delta: f64) {
@@ -251,7 +282,7 @@ impl Editor {
         // Step from what is shown, so a selected object grows from its own size.
         let now = self.size().round();
         let step = if now >= 20.0 { 2.0 } else { 1.0 };
-        let logical = (now + delta * step).clamp(1.0, 120.0);
+        let logical = (now + delta * step).clamp(tool.min_size(), 120.0_f64.max(now)); // a text scaled past 120 by its handles steps down from there
         self.sizes[tool.index()] = logical;
         let size = logical * self.img_scale;
         if let Some(idx) = self.selected {
@@ -370,6 +401,7 @@ impl Editor {
                 Some(Shape::Arrow { kind, .. }) => *kind,
                 _ => self.arrow,
             }),
+            toolbar::Bar::Crop => toolbar::Options::Crop(self.doc.state.expand),
         })
     }
 
@@ -378,13 +410,15 @@ impl Editor {
     pub(super) fn click_opt(&mut self, o: toolbar::Opt, dir: i8) {
         use toolbar::Opt;
         let Some(toolbar::Options::Text { tool, mut look }) = self.options() else {
-            if let Opt::Arrow(k) = o {
-                self.set_arrow(k);
+            match o {
+                Opt::Arrow(k) => self.set_arrow(k),
+                Opt::Expand(e) => self.set_expand(e),
+                _ => {}
             }
             return;
         };
         match o {
-            Opt::Arrow(_) => return,
+            Opt::Arrow(_) | Opt::Expand(_) => return,
             Opt::Font => {
                 self.fonts = match self.fonts {
                     Some(_) => None,
@@ -415,6 +449,15 @@ impl Editor {
         self.save_prefs();
     }
 
+    /// The canvas past the screenshot fills like `e`, now and next time.
+    fn set_expand(&mut self, e: Expand) {
+        if self.doc.state.expand != e {
+            self.doc.checkpoint();
+            self.doc.state.expand = e;
+        }
+        self.save_prefs();
+    }
+
     /// Text tool `tool` draws with `look` from now on; the text being typed
     /// or selected takes it too.
     pub(super) fn set_look(&mut self, tool: Tool, look: TextLook) {
@@ -428,7 +471,8 @@ impl Editor {
         self.save_prefs();
     }
 
-    /// Remember text looks and the arrow kind across runs, in the settings file.
+    /// Remember text looks, the arrow kind and the expand fill across runs,
+    /// in the settings file.
     fn save_prefs(&self) {
         let (mut cfg, problem) = crate::config::load();
         if problem.is_some() {
@@ -437,6 +481,7 @@ impl Editor {
         cfg.editor.text = self.look(Tool::Text).clone();
         cfg.editor.bubble = self.look(Tool::Bubble).clone();
         cfg.editor.arrow = self.arrow;
+        cfg.editor.expand = self.doc.state.expand;
         if let Err(e) = crate::config::save(&cfg) {
             eprintln!("waytorch: {e:#}");
         }
@@ -451,6 +496,45 @@ impl Editor {
                 *filled = !*filled;
             }
         }
+    }
+
+    /// What the tool in hand can do now: while typing, with a mark selected,
+    /// or about to draw.
+    fn hint_text(&self) -> String {
+        if let Some(o) = self.editing.and_then(|i| self.doc.state.objects.get(i)) {
+            return match o.shape {
+                Shape::Text { bubble: Some(_), .. } => "Enter: new line  ·  Ctrl+Enter or Esc: finish  ·  Drag the tail's dot to point it  ·  Scroll: size",
+                _ => "Enter: new line  ·  Ctrl+Enter or Esc: finish  ·  Ctrl+Backspace: delete a word  ·  Drag a corner or scroll: size",
+            }
+            .into();
+        }
+        if let Some(o) = self.selected_obj() {
+            let mut parts = vec!["Drag to move", "Drag the handles to reshape"];
+            if o.shape.rotates() {
+                parts.push("Round handle: turn (Shift: 15° steps)");
+            }
+            parts.extend(["Arrow keys: nudge", "Del: delete", "Esc: let go"]);
+            return parts.join("  ·  ");
+        }
+        self.tool.hint().into()
+    }
+
+    /// The hint to draw and how opaque, 0–1. A changed situation brings a
+    /// fresh hint, if hints are on.
+    fn hint_now(&mut self) -> Option<(String, f32)> {
+        let text = self.hint_text();
+        if self.hint.as_ref().is_none_or(|(t, _)| *t != text) {
+            self.hint = self.hints.then(|| (text, Instant::now()));
+        }
+        let (text, at) = self.hint.as_ref()?;
+        let left = HINT_FOR.saturating_sub(at.elapsed());
+        let alpha = (left.as_secs_f32() / HINT_FADE.as_secs_f32()).min(1.0);
+        (alpha > 0.0).then(|| (text.clone(), alpha))
+    }
+
+    /// `?` or F1: show the hint again, even with hints off.
+    fn show_hint(&mut self) {
+        self.hint = Some((self.hint_text(), Instant::now()));
     }
 
     fn show_toast(&mut self, s: String) {
@@ -539,6 +623,7 @@ impl Editor {
             o.fingerprint(&mut h);
         }
         self.doc.state.crop.map(|r| [r.x, r.y, r.w, r.h].map(f64::to_bits)).hash(&mut h);
+        self.doc.state.expand.hash(&mut h);
         h.finish()
     }
 
@@ -674,7 +759,8 @@ impl Scene for Editor {
     }
 
     /// Redraw when something time-based should look different from what is
-    /// on screen: the caret blinked, a tooltip is due, a toast expired.
+    /// on screen: the caret blinked, a tooltip is due, a toast expired, the
+    /// hint faded a step.
     fn tick(&mut self) -> Flow {
         if let Some(rx) = &self.fetching {
             match rx.try_recv() {
@@ -691,7 +777,8 @@ impl Scene for Editor {
         if self.toast.as_ref().is_some_and(|(_, at)| at.elapsed() > TOAST_FOR) {
             self.toast = None;
         }
-        let want = render::Shown { caret: self.caret_on(), tooltip: self.tooltip_on(), toast: self.toast.is_some() };
+        let hint = render::hint_level(self.hint_now().map(|(_, a)| a));
+        let want = render::Shown { caret: self.caret_on(), tooltip: self.tooltip_on(), toast: self.toast.is_some(), hint };
         if want != self.cache.shown { Flow::RedrawAll } else { Flow::Idle }
     }
 }

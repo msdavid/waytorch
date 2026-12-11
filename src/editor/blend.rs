@@ -216,7 +216,7 @@ mod tests {
     use crate::config::TextLook;
 
     fn text(look: TextLook) -> Object {
-        Object { shape: Shape::Text { pos: (20.3, 20.6), text: "Hello".into(), bubble: None, look }, color: tiny_skia::Color::from_rgba8(20, 20, 20, 255), size: 18.0 }
+        Object { shape: Shape::Text { pos: (20.3, 20.6), text: "Hello".into(), bubble: None, look }, color: tiny_skia::Color::from_rgba8(20, 20, 20, 255), size: 18.0, angle: 0.0 }
     }
 
     fn base() -> Pixmap {

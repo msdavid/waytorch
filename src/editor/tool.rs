@@ -82,17 +82,44 @@ impl Tool {
             Tool::Bubble => 20.0,
             Tool::Counter => 14.0,
             Tool::Pixelate => 12.0,
+            // A clone's border: none until the user asks for one.
+            Tool::Clone => 0.0,
             // The edge of an emoji placed with a click.
             Tool::Emoji => 48.0,
-            Tool::Select | Tool::Pencil | Tool::Line | Tool::Arrow | Tool::Rect | Tool::Ellipse | Tool::Clone | Tool::Crop => 4.0,
+            Tool::Select | Tool::Pencil | Tool::Line | Tool::Arrow | Tool::Rect | Tool::Ellipse | Tool::Crop => 4.0,
         }
+    }
+
+    /// The smallest size: a border can go away, a stroke cannot.
+    pub fn min_size(self) -> f64 {
+        if self == Tool::Clone { 0.0 } else { 1.0 }
     }
 
     pub fn has_size(self) -> bool {
         match self {
-            // An emoji is sized by its handles, like pasted pixels.
-            Tool::Select | Tool::Clone | Tool::Emoji | Tool::Crop => false,
-            Tool::Pencil | Tool::Line | Tool::Arrow | Tool::Rect | Tool::Ellipse | Tool::Marker | Tool::Text | Tool::Bubble | Tool::Counter | Tool::Pixelate => true,
+            // An emoji is sized by its handles; for a clone or picture the size is its border.
+            Tool::Select | Tool::Emoji | Tool::Crop => false,
+            Tool::Pencil | Tool::Line | Tool::Arrow | Tool::Rect | Tool::Ellipse | Tool::Marker | Tool::Text | Tool::Bubble | Tool::Counter | Tool::Pixelate | Tool::Clone => true,
+        }
+    }
+
+    /// What else the tool does, for the hint above the toolbar.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Tool::Select => "Click a mark to pick it  ·  Ctrl+click: the mark below  ·  Ctrl+scroll: zoom  ·  Alt+drag: pan  ·  1–8: colour",
+            Tool::Pencil => "Drag to draw  ·  Shift: a straight stroke  ·  Scroll: width",
+            Tool::Line => "Drag to draw  ·  Shift: 45° steps  ·  Scroll: width",
+            Tool::Arrow => "Drag to draw  ·  Shift: 45° steps  ·  Scroll: width  ·  Bar at right: the kind of arrow",
+            Tool::Rect => "Drag to draw  ·  Shift: a square  ·  F: filled  ·  Scroll: line width",
+            Tool::Ellipse => "Drag to draw  ·  Shift: a circle  ·  F: filled  ·  Scroll: line width",
+            Tool::Marker => "Drag to highlight  ·  Shift: a straight stroke  ·  Scroll: width",
+            Tool::Text => "Click to type  ·  Click a text to edit it  ·  Scroll: size  ·  Bar at right: font and blending in",
+            Tool::Counter => "Click to place a step  ·  Drag to aim its tail  ·  Drag a tail's dot to turn it  ·  Scroll: size",
+            Tool::Bubble => "Click to type in a bubble  ·  Drag a tail's dot to point it  ·  Scroll: size",
+            Tool::Pixelate => "Drag over what to hide  ·  Shift: a square  ·  Scroll: block size",
+            Tool::Clone => "Drag an area to copy it  ·  Shift: a square  ·  Then drag the copy into place  ·  Scroll: border",
+            Tool::Emoji => "Click to place  ·  Drag to size  ·  J: choose another",
+            Tool::Crop => "Drag to crop  ·  Drag past the edge to grow the canvas  ·  Enter or another tool: apply  ·  Esc: clear the crop",
         }
     }
 

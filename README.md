@@ -119,9 +119,27 @@ monitor, and Esc or right-click cancels.
 
 ## Editor
 
+A faded line above the toolbar says what the tool in hand can do (Shift,
+the wheel, its handles, the bar at the right). It shows when the tool or the
+mark in hand changes and fades after a few seconds; press `?` or F1 to see it
+again.
+
 Every mark is an object: pick it with the select tool (`V`) to move it, nudge
 it with the arrow keys (Shift for 10 px), or delete it. Double-click text to
 edit it again.
+
+A mark you just made stays selected, with the tool still in hand: drag its
+handles to reshape it, drag it to move it, or pick a colour, size, fill or
+kind to restyle it. A press anywhere else makes the next mark. Press Esc to
+let go of it first if the colour or size is meant for the next mark only.
+Pencil and highlighter strokes are not selected, so the next stroke can
+start on the last.
+
+Rectangles, ellipses, pictures, clones, emoji and plain text can turn: drag the round
+handle above a selected one (Shift turns in 15° steps; double-click the handle
+to stand it straight again). Boxes turn around their centre, text around where
+it starts. Turned text drops its blend-in effects, which need the screen's
+pixel grid.
 
 With the Text or speech bubble tool, or while a text is typed or selected,
 a second bar stands at the right edge: the font (any installed one; type to
@@ -146,13 +164,13 @@ eyedropper (`I`) and pick the font the screenshot uses.
 | `R` | Rectangle |
 | `E` | Ellipse |
 | `M` | Highlighter |
-| `T` | Text: click and type (Esc or Ctrl+Enter finishes). Over any text the pointer is an I-beam: click to type into it. Its border shows move arrows: drag there to move it |
+| `T` | Text: click and type (Esc or Ctrl+Enter finishes). Over any text the pointer is an I-beam: click to type into it. Its border shows move arrows: drag there to move it. Drag a corner handle of selected text to resize it (the opposite corner stays), or scroll |
 | `N` | Numbered step with a tail: click for a short one pointing down-left, or drag to aim and stretch it (up to about three and a half radii from the centre); each one counts up. With this tool (or the circle selected), drag the dot at the tail's tip to turn or stretch it (drag it into the circle to hide it) |
 | `S` | Speech bubble: click and type; the text sits in a filled bubble in the current colour. With this tool (or the bubble selected), drag the dot at the tail's tip to point it (it reaches up to four text heights out; drag it into the bubble to hide it). Double-click to change the text |
 | `B` | Pixelate |
-| `K` | Clone region (drag an area; the copy becomes a movable object) |
+| `K` | Clone region (drag an area; the copy becomes a movable object). The copy has no border: scroll up to add one in the current colour, and scroll down to remove it. A picture works the same way |
 | `J` | Emoji (opens the chooser; click to place, drag to size) |
-| `C` | Crop |
+| `C` | Crop. The whole screenshot shows while you adjust; Enter (or any other tool) applies the crop: the view then shows just the result, and the tool you had before comes back. Pick crop again to change it. Drag past the screenshot's edge to make the canvas larger. The bar at the right edge picks what fills the new area: the colour that most of the screenshot's edge has on that side (text there does not change it), or transparency. Marks show only on the canvas, as they will in the copy |
 | `F` | Toggle filled shapes |
 
 | Key | Action |
@@ -215,6 +233,8 @@ sizes = { arrow = 4, text = 24, marker = 18 }   # any of the drawing tools
 # How new text looks; [editor.bubble] is the same for speech bubbles.
 text = { font = "", snap = false, fringe = false, soft = 0.0, noise = 0 }
 arrow = "plain"   # plain tapered double curved block
+expand = "edge"   # what fills a crop past the screenshot: edge or transparent
+hints = true      # show what the tool can do above the toolbar (? or F1 shows it anyway)
 # font: an installed family, empty for the built-in Adwaita Sans;
 # soft: blur in pixels, 0-1.5 in tenths; noise: JPEG strength, 0-20
 
@@ -264,6 +284,7 @@ waytorch says why on stderr and carries on with the defaults.
 | `src/editor/emoji.rs` | The bundled emoji and their chooser |
 | `src/editor/fonts.rs` | The font list opened from the text options bar |
 | `src/editor/blend.rs` | Text that imitates the screenshot's: pixel snapping, fringes, blur, JPEG |
+| `src/editor/canvas.rs` | The canvas past the screenshot: edge colours, its fill, and cutting marks at its edge |
 | `scripts/` | Release helpers: the third-party licence list |
 | `.github/workflows/` | CI (format, lint, tests, static build, minimum Rust) and the tag-triggered release |
 

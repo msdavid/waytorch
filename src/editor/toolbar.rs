@@ -1,13 +1,14 @@
 //! The floating toolbar at the bottom of the editor: tools, fill, colours,
 //! eyedropper, size, stacking order, and the open/undo/redo/copy/save
 //! actions. Every button names its key in a tooltip. A second, vertical
-//! bar of the same thickness stands at the right edge while text or a
-//! speech bubble is in hand: its font and how it blends in.
+//! bar of the same thickness stands at the right edge for the tools with
+//! options: text and speech bubbles (font, blending in), arrows (kind) and
+//! crop (what fills the canvas past the screenshot).
 
 use tiny_skia::{PixmapMut, Transform};
 
 use super::tool::Tool;
-use crate::config::{ArrowKind, EnterAction, Rgb};
+use crate::config::{ArrowKind, EnterAction, Expand, Rgb};
 use crate::geom::Rect;
 use crate::ui::paint::{self, Icon, rgba};
 use crate::ui::text::{self, Weight};
@@ -33,6 +34,8 @@ pub enum Opt {
     Noise,
     /// Draw arrows of this kind.
     Arrow(ArrowKind),
+    /// Fill the canvas past the screenshot like this.
+    Expand(Expand),
 }
 
 /// Which options bar stands at the right edge.
@@ -42,6 +45,8 @@ pub enum Bar {
     Text,
     /// The arrow tool: its kinds.
     Arrow,
+    /// The crop tool: what fills the canvas past the screenshot.
+    Crop,
 }
 
 /// What the options bar shows: the look of text, or the kind of arrow.
@@ -53,6 +58,7 @@ pub enum Options {
         look: crate::config::TextLook,
     },
     Arrow(ArrowKind),
+    Crop(Expand),
 }
 
 impl Options {
@@ -60,22 +66,26 @@ impl Options {
         match self {
             Options::Text { .. } => Bar::Text,
             Options::Arrow(_) => Bar::Arrow,
+            Options::Crop(_) => Bar::Crop,
         }
     }
 
     fn look(&self) -> crate::config::TextLook {
         match self {
             Options::Text { look, .. } => look.clone(),
-            Options::Arrow(_) => Default::default(),
+            Options::Arrow(_) | Options::Crop(_) => Default::default(),
         }
     }
 }
 
 impl Bar {
+    const ALL: [Bar; 3] = [Bar::Text, Bar::Arrow, Bar::Crop];
+
     pub fn of(tool: Tool) -> Option<Bar> {
         match tool {
             t if t.is_text() => Some(Bar::Text),
             Tool::Arrow => Some(Bar::Arrow),
+            Tool::Crop => Some(Bar::Crop),
             _ => None,
         }
     }
@@ -84,6 +94,7 @@ impl Bar {
         match self {
             Bar::Text => vec![Opt::Font, Opt::Snap, Opt::Fringe, Opt::Soft, Opt::Noise],
             Bar::Arrow => ArrowKind::ALL.map(Opt::Arrow).to_vec(),
+            Bar::Crop => Expand::ALL.map(Opt::Expand).to_vec(),
         }
     }
 }
@@ -114,6 +125,7 @@ impl Item {
                 let step = "click for more, Shift+click for less, or scroll";
                 match o {
                     Opt::Arrow(k) => k.name().into(),
+                    Opt::Expand(e) => e.name().into(),
                     Opt::Font => format!("Font: {}", if l.font.is_empty() { text::BUILTIN_FONT } else { &l.font }),
                     Opt::Snap => format!("Snap to pixels, like screen text: {}", onoff(l.snap)),
                     Opt::Fringe => format!("Colour fringes of LCD text: {}", onoff(l.fringe)),
@@ -202,7 +214,7 @@ pub struct Toolbar {
     scale: f64,
     /// Each options bar: its buttons in its own local units, its height,
     /// and where it sits (bar → scene); indexed by [`Bar`].
-    bars: [OptBar; 2],
+    bars: [OptBar; Bar::ALL.len()],
 }
 
 struct OptBar {
@@ -260,7 +272,7 @@ impl Toolbar {
             push(&mut items, BTN, Item::Action(a), &mut x);
         }
         let width = x - GAP + PAD;
-        let bars = [OptBar::new(Bar::Text), OptBar::new(Bar::Arrow)];
+        let bars = Bar::ALL.map(OptBar::new);
         Toolbar { items, seps, width, origin: (0.0, 0.0), scale: 1.0, bars }
     }
 
@@ -303,7 +315,7 @@ impl Toolbar {
     /// Where `item` sits, in scene coordinates.
     pub fn item_rect(&self, item: Item) -> Option<Rect> {
         match item {
-            Item::Opt(o) => [Bar::Text, Bar::Arrow].into_iter().find_map(|b| self.bar(b).opts.iter().find(|(_, it)| *it == o).map(|(r, _)| self.opt_to_scene(b, *r))),
+            Item::Opt(o) => Bar::ALL.into_iter().find_map(|b| self.bar(b).opts.iter().find(|(_, it)| *it == o).map(|(r, _)| self.opt_to_scene(b, *r))),
             _ => self.items.iter().find(|(_, it)| *it == item).map(|(r, _)| self.to_scene(*r)),
         }
     }
@@ -326,6 +338,7 @@ impl Toolbar {
             let (x, y, w, h) = (r.x as f32, r.y as f32, r.w as f32, r.h as f32);
             let on = match o {
                 Opt::Arrow(k) => matches!(opts, Options::Arrow(a) if *a == k),
+                Opt::Expand(e) => matches!(opts, Options::Crop(x) if *x == e),
                 Opt::Font => false,
                 Opt::Snap => l.snap,
                 Opt::Fringe => l.fringe,
@@ -340,8 +353,24 @@ impl Toolbar {
                 Opt::Arrow(k) => {
                     // Drawn 2.5× and scaled down, so heads keep their real proportions.
                     let shape = super::doc::Shape::Arrow { a: (-20.0, 20.0), b: (20.0, -20.0), kind: k, bend: 0.25 };
-                    let o = super::doc::Object { shape, color: paint::TEXT, size: 4.0 };
+                    let o = super::doc::Object { shape, color: paint::TEXT, size: 4.0, angle: 0.0 };
                     o.render(px, t.pre_translate(cx, cy).pre_scale(0.4, 0.4), &tiny_skia::Pixmap::new(1, 1).expect("1×1"));
+                }
+                // A screenshot with its canvas grown round it.
+                Opt::Expand(e) => {
+                    let (s, m) = (18.0, 5.0);
+                    match e {
+                        Expand::Edge => paint::fill(px, paint::rrect(cx - s / 2.0, cy - s / 2.0, s, s, 2.0), rgba(120, 175, 235, 255), t),
+                        Expand::Transparent => {
+                            for (i, j) in [(0, 0), (1, 1), (2, 2), (0, 2), (2, 0)] {
+                                let q = s / 3.0;
+                                let r = paint::rrect(cx - s / 2.0 + i as f32 * q, cy - s / 2.0 + j as f32 * q, q, q, 0.0);
+                                paint::fill(px, r, paint::TEXT_DIM, t);
+                            }
+                        }
+                    }
+                    paint::stroke(px, paint::rrect(cx - s / 2.0, cy - s / 2.0, s, s, 2.0), paint::TEXT, 1.0, t);
+                    paint::fill(px, paint::rrect(cx - s / 2.0 + m, cy - s / 2.0 + m, s - 2.0 * m, s - 2.0 * m, 1.0), paint::TEXT, t);
                 }
                 // "Aa" in the font itself.
                 Opt::Font => {

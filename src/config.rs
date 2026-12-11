@@ -87,6 +87,32 @@ pub struct Editor {
     pub bubble: TextLook,
     /// The kind of arrow the arrow tool draws.
     pub arrow: ArrowKind,
+    /// What fills the canvas where a crop reaches past the screenshot.
+    pub expand: Expand,
+    /// Show what the tool in hand can do, above the toolbar, for a few
+    /// seconds after it changes. `?` or F1 shows it either way.
+    pub hints: bool,
+}
+
+/// What fills the canvas where the crop reaches past the screenshot.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Expand {
+    /// Each side takes the colour most of the screenshot's edge there has.
+    #[default]
+    Edge,
+    Transparent,
+}
+
+impl Expand {
+    pub const ALL: [Expand; 2] = [Expand::Edge, Expand::Transparent];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Expand::Edge => "Expand with the edge colour: drag the crop past the screenshot",
+            Expand::Transparent => "Expand with transparency: drag the crop past the screenshot",
+        }
+    }
 }
 
 /// What an arrow looks like.
@@ -131,6 +157,8 @@ impl Default for Editor {
             text: TextLook::default(),
             bubble: TextLook::default(),
             arrow: ArrowKind::default(),
+            expand: Expand::default(),
+            hints: true,
         }
     }
 }

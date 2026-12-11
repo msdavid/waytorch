@@ -8,6 +8,32 @@ release (0.x.0) may change command-line flags or settings keys; patch releases
 
 ## [Unreleased]
 
+### Added
+
+- The crop can reach past the screenshot to make the canvas larger. Each new
+  area takes the colour that most of the screenshot's edge has on that side,
+  or stays transparent; the crop tool's bar picks which, and waytorch keeps
+  the choice for the next time.
+- Rectangles, ellipses, pictures, clones, emoji and plain text turn with a handle
+  above them when selected; Shift turns in 15° steps, and a double-click on
+  the handle stands the object straight.
+- Selected text has corner handles that resize it, as well as the wheel.
+- A faded hint above the toolbar tells what the tool in hand can do; it
+  fades after a few seconds, `?` or F1 shows it again, and `hints = false`
+  turns it off.
+
+### Changed
+
+- Enter, or picking another tool, applies the crop: the editor then shows
+  only the cropped image, as copy and save will have it, and goes back to the
+  tool used before. Picking crop again shows the whole screenshot to adjust it.
+- A mark you just made stays selected, so the tool in hand can reshape, move
+  or restyle it at once (not pencil or highlighter strokes).
+- Marks that reach past the canvas are cut in the editor, as they are in the
+  copy and the saved file.
+- A cloned region has no border. Scroll up to give a clone or a picture a
+  border in the current colour, and scroll down to remove it.
+
 ## [0.1.0] - 2026-12-07
 
 First public release.

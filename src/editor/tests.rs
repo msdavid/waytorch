@@ -354,6 +354,8 @@ mod size_control {
         ed.input(Input::Press { x: a.0, y: a.1, button: Button::Left }, none);
         ed.input(Input::Move { x: b.0, y: b.1 }, none);
         ed.input(Input::Release { x: b.0, y: b.1, button: Button::Left }, none);
+        assert_eq!(ed.selected, Some(0), "the arrow just drawn is selected");
+        ed.key(Keysym::Escape, None, none);
         for _ in 0..5 {
             ed.key(Keysym::bracketright, None, none); // the tool's size moves on
         }
@@ -468,13 +470,13 @@ mod tail_handles {
         let none = Mods::default();
         ed.key(Keysym::n, None, none);
         press_drag(&mut ed, (100.0, 100.0), (100.0, 100.0));
-        assert_eq!(ed.selected, None, "a fresh step stays unselected");
+        assert_eq!(ed.selected, Some(0), "a fresh step is selected");
         assert_eq!(ed.with_handles(), vec![0], "but its tail handle shows");
         let tip = ed.doc.state.objects[0].handles()[0].1;
         press_drag(&mut ed, tip, (100.0, 160.0));
         assert_eq!(ed.doc.state.objects.len(), 1, "grabbing the tail places no new step");
         let Shape::Counter { tail: Some(t), .. } = ed.doc.state.objects[0].shape else { panic!() };
-        assert_eq!(t.angle, std::f64::consts::FRAC_PI_2);
+        assert!((t.angle - std::f64::consts::FRAC_PI_2).abs() < 1e-9, "{}", t.angle);
 
         ed.key(Keysym::s, None, none);
         assert!(ed.with_handles().is_empty(), "the bubble tool shows bubbles' handles, not steps'");
@@ -682,6 +684,9 @@ mod arrow_kinds {
         let none = Mods::default();
         ed.key(Keysym::a, None, none);
         for (i, k) in ArrowKind::ALL.into_iter().enumerate() {
+            if ed.selected.is_some() {
+                ed.key(Keysym::Escape, None, none); // else the bar restyles the arrow just drawn
+            }
             let c = ed.toolbar.item_rect(Item::Opt(Opt::Arrow(k))).unwrap().center();
             ed.input(Input::Press { x: c.0, y: c.1, button: Button::Left }, none);
             ed.input(Input::Release { x: c.0, y: c.1, button: Button::Left }, none);
@@ -719,5 +724,429 @@ mod arrow_kinds {
             ed.draw(&mut px.as_mut(), &crate::ui::View { size: (1280.0, 860.0), scale: 1.0, ..Default::default() });
             px.save_png(format!("{dir}/arrow-kinds.png")).unwrap();
         }
+    }
+}
+
+mod clones {
+    use super::*;
+
+    /// The alpha of pixel (x, y) in the flattened document.
+    fn alpha(ed: &Editor, (x, y): (u32, u32)) -> u8 {
+        ed.doc.flatten().unwrap().pixel(x, y).unwrap().alpha()
+    }
+
+    #[test]
+    fn a_clone_has_no_border_until_the_wheel_gives_it_one() {
+        let mut ed = editor();
+        ed.set_tool(Tool::Clone);
+        press_drag(&mut ed, (100.0, 100.0), (160.0, 140.0));
+        let Shape::Image { r, .. } = ed.doc.state.objects[0].shape else { panic!("no clone") };
+        ed.selected = Some(0);
+        let edge = ((r.x + r.w / 2.0) as u32, r.y as u32);
+        assert_eq!(ed.size(), 0.0, "a new clone has no border");
+        assert_eq!(alpha(&ed, edge), 0, "nothing drawn on the clone's edge");
+
+        let at = ed.to_scene((r.x + 10.0, r.y + 10.0));
+        let none = Mods::default();
+        for _ in 0..3 {
+            ed.input(Input::Scroll { x: at.0, y: at.1, steps: -1.0 }, none);
+        }
+        assert_eq!(ed.size(), 3.0, "the wheel grows the border");
+        assert_eq!(alpha(&ed, edge), 255, "a solid border on the edge");
+
+        for _ in 0..5 {
+            ed.input(Input::Scroll { x: at.0, y: at.1, steps: 1.0 }, none);
+        }
+        assert_eq!(ed.size(), 0.0, "the wheel takes the border away again");
+        assert_eq!(alpha(&ed, edge), 0);
+    }
+}
+
+mod expand {
+    use super::*;
+    use crate::config::Expand;
+    use crate::ui::{Scene, View};
+
+    const BLUE: (u8, u8, u8) = (150, 200, 240);
+
+    /// A light blue 400×300 screenshot with a white line of "text" along
+    /// its left edge, in a 1280×860 window.
+    fn blue_editor() -> Editor {
+        let _ = editor(); // settings go to the private folder
+        let mut img = tiny_skia::Pixmap::new(400, 300).unwrap();
+        img.fill(tiny_skia::Color::from_rgba8(BLUE.0, BLUE.1, BLUE.2, 255));
+        let mut white = tiny_skia::Paint::default();
+        white.set_color(tiny_skia::Color::WHITE);
+        img.fill_rect(tiny_skia::Rect::from_xywh(2.0, 40.0, 5.0, 60.0).unwrap(), &white, tiny_skia::Transform::identity(), None);
+        let mut ed = Editor::new(img, 1.0, None, &crate::config::Config::default());
+        ed.resized(1280.0, 860.0);
+        ed
+    }
+
+    fn rgba(p: &tiny_skia::Pixmap, x: u32, y: u32) -> [u8; 4] {
+        let c = p.pixel(x, y).unwrap().demultiply();
+        [c.red(), c.green(), c.blue(), c.alpha()]
+    }
+
+    /// The editor as the user sees it, and the colour at image point `p`.
+    fn on_screen(ed: &mut Editor, p: Pt) -> [u8; 4] {
+        let mut px = tiny_skia::Pixmap::new(1280, 860).unwrap();
+        ed.draw(&mut px.as_mut(), &View { scale: 1.0, size: (1280.0, 860.0), ..View::default() });
+        let (x, y) = ed.to_scene(p);
+        rgba(&px, x as u32, y as u32)
+    }
+
+    #[test]
+    fn a_crop_past_the_edge_grows_the_canvas_in_the_edge_colour() {
+        let mut ed = blue_editor();
+        ed.set_tool(Tool::Crop);
+        press_drag(&mut ed, (-40.0, 0.0), (400.0, 300.0));
+        let out = ed.doc.flatten().unwrap();
+        assert_eq!((out.width(), out.height()), (440, 300), "40 px more on the left");
+        assert_eq!(rgba(&out, 10, 70), [BLUE.0, BLUE.1, BLUE.2, 255], "the text in the strip does not win");
+        assert_eq!(rgba(&out, 50, 150), [BLUE.0, BLUE.1, BLUE.2, 255], "the screenshot moved right");
+        assert_eq!(on_screen(&mut ed, (-20.0, 150.0)), [BLUE.0, BLUE.1, BLUE.2, 255], "the editor shows it too");
+    }
+
+    #[test]
+    fn transparent_expansion_is_undoable() {
+        let mut ed = blue_editor();
+        ed.set_tool(Tool::Crop);
+        press_drag(&mut ed, (0.0, -30.0), (400.0, 300.0));
+        ed.click_opt(toolbar::Opt::Expand(Expand::Transparent), 1);
+        let out = ed.doc.flatten().unwrap();
+        assert_eq!((out.width(), out.height()), (400, 330));
+        assert_eq!(rgba(&out, 200, 10)[3], 0, "transparent above the screenshot");
+        ed.undo(false);
+        assert_eq!(ed.doc.state.expand, Expand::Edge);
+        assert_eq!(rgba(&ed.doc.flatten().unwrap(), 200, 10)[3], 255);
+    }
+
+    #[test]
+    fn marks_past_the_canvas_are_cut_on_screen_as_in_the_copy() {
+        let mut ed = blue_editor();
+        ed.set_tool(Tool::Rect);
+        ed.filled = true;
+        press_drag(&mut ed, (-60.0, 100.0), (60.0, 160.0));
+        let red = on_screen(&mut ed, (30.0, 130.0));
+        assert_eq!(red[..3], [0xFF, 0x3B, 0x30], "on the screenshot: drawn");
+        let bg = crate::ui::paint::WINDOW_BG.to_color_u8();
+        assert_eq!(on_screen(&mut ed, (-30.0, 130.0))[..3], [bg.red(), bg.green(), bg.blue()], "past it: cut");
+
+        // Grow the canvas over that part: now it shows, and is copied.
+        ed.set_tool(Tool::Crop);
+        press_drag(&mut ed, (-50.0, 0.0), (400.0, 300.0));
+        assert_eq!(on_screen(&mut ed, (-30.0, 130.0))[..3], red[..3], "on the grown canvas: drawn");
+        assert_eq!(rgba(&ed.doc.flatten().unwrap(), 20, 130)[..3], red[..3]);
+    }
+}
+
+mod rotation {
+    use super::*;
+    use crate::editor::doc::Handle;
+    use crate::ui::Keysym;
+
+    /// A filled 100×40 rectangle centred at (200, 150), selected.
+    fn bar() -> Editor {
+        let mut ed = editor();
+        ed.set_tool(Tool::Rect);
+        ed.filled = true;
+        press_drag(&mut ed, (150.0, 130.0), (250.0, 170.0));
+        ed.set_tool(Tool::Select);
+        ed.selected = Some(0);
+        ed
+    }
+
+    fn handle(ed: &Editor, which: Handle) -> Pt {
+        ed.handles_of(0).into_iter().find(|(h, _)| *h == which).map(|(_, p)| p).expect("the handle")
+    }
+
+    fn ink(ed: &Editor, (x, y): Pt) -> bool {
+        ed.doc.flatten().unwrap().pixel(x as u32, y as u32).unwrap().alpha() > 0
+    }
+
+    #[test]
+    fn the_turning_handle_turns_a_rectangle() {
+        let mut ed = bar();
+        let h = handle(&ed, Handle::Rotate);
+        assert!((h.0 - 200.0).abs() < 1e-6 && h.1 < 140.0, "straight above the middle: {h:?}");
+        // From straight above the centre to straight right of it: a quarter turn.
+        press_drag(&mut ed, h, (200.0 + (150.0 - h.1), 150.0));
+        assert!((ed.doc.state.objects[0].angle - 90.0).abs() < 1e-6);
+        assert!(ink(&ed, (200.0, 190.0)) && !ink(&ed, (240.0, 150.0)), "now tall and thin");
+        assert!(ed.doc.object_at(200.0, 190.0, 0.0) == Some(0), "a click finds it where it shows");
+        assert!(ed.doc.object_at(240.0, 150.0, 0.0).is_none());
+
+        ed.undo(false);
+        assert_eq!(ed.doc.state.objects[0].angle, 0.0, "undo turns it back");
+    }
+
+    #[test]
+    fn shift_turns_in_steps_and_a_double_click_stands_it_straight() {
+        let mut ed = bar();
+        let h = handle(&ed, Handle::Rotate);
+        let shift = Mods { shift: true, ..Mods::default() };
+        let (a, b) = (ed.to_scene(h), ed.to_scene((260.0, 100.0)));
+        ed.input(Input::Press { x: a.0, y: a.1, button: Button::Left }, shift);
+        ed.input(Input::Move { x: b.0, y: b.1 }, shift);
+        ed.input(Input::Release { x: b.0, y: b.1, button: Button::Left }, shift);
+        let angle = ed.doc.state.objects[0].angle;
+        assert!(angle > 0.0 && (angle / 15.0).fract() == 0.0, "{angle} is a multiple of 15");
+
+        let h = ed.to_scene(handle(&ed, Handle::Rotate));
+        click_scene(&mut ed, h, Mods::default());
+        click_scene(&mut ed, h, Mods::default());
+        assert_eq!(ed.doc.state.objects[0].angle, 0.0);
+    }
+
+    #[test]
+    fn resizing_a_turned_box_keeps_the_far_side_in_place() {
+        let mut ed = bar();
+        ed.doc.state.objects[0].angle = 90.0;
+        // Turned a quarter: the box's right edge now faces down; its left
+        // edge (held still) is at the top, y = 100.
+        let o = &ed.doc.state.objects[0];
+        let top = o.world((150.0, 150.0));
+        let right = handle(&ed, Handle::Box(1, 0));
+        assert!((right.0 - 200.0).abs() < 1e-6 && (right.1 - 200.0).abs() < 1e-6, "{right:?}");
+        press_drag(&mut ed, right, (200.0, 230.0));
+        let o = &ed.doc.state.objects[0];
+        let top2 = o.world(match o.shape {
+            Shape::Rect { r, .. } => (r.x, r.center().1),
+            _ => unreachable!(),
+        });
+        assert!((top.0 - top2.0).abs() < 1e-6 && (top.1 - top2.1).abs() < 1e-6, "{top:?} → {top2:?}");
+        assert!(ink(&ed, (200.0, 225.0)), "it grew downwards, as it looks");
+    }
+
+    #[test]
+    fn only_boxes_pictures_clones_emoji_and_plain_text_turn() {
+        let mut ed = editor();
+        for (tool, a, b) in [(Tool::Arrow, (10.0, 10.0), (90.0, 40.0)), (Tool::Counter, (150.0, 50.0), (150.0, 50.0)), (Tool::Pixelate, (200.0, 10.0), (260.0, 60.0))] {
+            ed.set_tool(tool);
+            press_drag(&mut ed, a, b);
+        }
+        ed.set_tool(Tool::Select);
+        for i in 0..ed.doc.state.objects.len() {
+            ed.selected = Some(i);
+            assert!(!ed.handles_of(i).iter().any(|(h, _)| *h == Handle::Rotate), "object {i} has no turning handle");
+        }
+        ed.set_tool(Tool::Clone);
+        press_drag(&mut ed, (10.0, 200.0), (60.0, 250.0));
+        let i = ed.doc.state.objects.len() - 1;
+        assert!(ed.handles_of(i).iter().any(|(h, _)| *h == Handle::Rotate), "a clone turns");
+
+        ed.set_tool(Tool::Text);
+        click(&mut ed, (100.0, 120.0));
+        for ch in "Hi".chars() {
+            ed.key(Keysym::from_char(ch), Some(ch.to_string()), Mods::default());
+        }
+        ed.commit_text();
+        let i = ed.doc.state.objects.len() - 1;
+        ed.selected = Some(i);
+        assert!(ed.handles_of(i).iter().any(|(h, _)| *h == Handle::Rotate), "plain text turns");
+    }
+
+    #[test]
+    fn turned_text_drops_the_blend_in_effects() {
+        let mut ed = editor();
+        let look = crate::config::TextLook { snap: true, noise: 5, ..Default::default() };
+        let mut o = ed.new_object(Shape::Text { pos: (100.0, 100.0), text: "Hello".into(), bubble: None, look });
+        o.angle = 90.0;
+        ed.doc.state.objects.push(o);
+        let out = ed.doc.flatten().unwrap();
+        // Turned a quarter around its start, the word runs down, not right.
+        let column = (100..160).any(|y| out.pixel(90, y).unwrap().alpha() > 0);
+        let row = (100..160).any(|x| out.pixel(x, 108).unwrap().alpha() > 0);
+        assert!(column && !row);
+    }
+}
+
+mod fresh_marks {
+    use super::*;
+    use crate::ui::Keysym;
+
+    /// After drawing, the colour buttons and the size keys restyle the mark
+    /// just made, with the tool still in hand; Esc lets go of it.
+    #[test]
+    fn the_mark_just_made_takes_colour_and_size() {
+        let none = Mods::default();
+        let marks: [(char, &str); 6] = [('r', ""), ('e', ""), ('a', ""), ('n', ""), ('t', "Hi"), ('s', "Hi")];
+        for (key, typed) in marks {
+            let mut ed = editor();
+            ed.key(Keysym::from_char(key), None, none);
+            press_drag(&mut ed, (100.0, 100.0), if typed.is_empty() && key != 'n' { (220.0, 180.0) } else { (100.0, 100.0) });
+            for ch in typed.chars() {
+                ed.key(Keysym::from_char(ch), Some(ch.to_string()), none);
+            }
+            if !typed.is_empty() {
+                ed.key(Keysym::Escape, None, none); // finishes typing; the text stays selected
+            }
+            assert_eq!(ed.selected, Some(0), "'{key}': the new mark is selected");
+            assert_eq!(ed.tool, Tool::for_shape(&ed.doc.state.objects[0].shape), "'{key}': the tool stays");
+            let size = ed.doc.state.objects[0].size;
+            ed.set_color(4);
+            ed.key(Keysym::bracketright, None, none);
+            let o = &ed.doc.state.objects[0];
+            assert_eq!(o.color, ed.current_color().color(), "'{key}': recoloured");
+            assert!(o.size > size, "'{key}': grown");
+
+            ed.key(Keysym::Escape, None, none);
+            assert_eq!(ed.selected, None, "'{key}': a second Esc lets go");
+            ed.set_color(1);
+            assert_ne!(ed.doc.state.objects[0].color, ed.current_color().color(), "'{key}': then the colour is for the next mark");
+        }
+    }
+
+    #[test]
+    fn a_freehand_stroke_stays_unselected() {
+        let mut ed = editor();
+        ed.key(Keysym::p, None, Mods::default());
+        press_drag(&mut ed, (100.0, 100.0), (150.0, 130.0));
+        assert_eq!(ed.selected, None, "the next stroke may start on this one");
+    }
+}
+
+mod text_handles {
+    use super::*;
+    use crate::editor::doc::Handle;
+    use crate::ui::Keysym;
+
+    /// "Hello" typed at (100, 100) and finished: selected, with the text tool.
+    fn hello() -> Editor {
+        let mut ed = editor();
+        ed.set_tool(Tool::Text);
+        click(&mut ed, (100.0, 100.0));
+        for ch in "Hello".chars() {
+            ed.key(Keysym::from_char(ch), Some(ch.to_string()), Mods::default());
+        }
+        ed.key(Keysym::Escape, None, Mods::default());
+        ed
+    }
+
+    fn corner(ed: &Editor, sx: i8, sy: i8) -> Pt {
+        ed.handles_of(0).into_iter().find(|(h, _)| *h == Handle::Box(sx, sy)).map(|(_, p)| p).expect("a corner handle")
+    }
+
+    #[test]
+    fn a_corner_scales_the_text_and_the_opposite_corner_stays() {
+        let mut ed = hello();
+        assert_eq!(ed.handles_of(0).iter().filter(|(h, _)| matches!(h, Handle::Box(..))).count(), 4, "four corners, no edges");
+        let size = ed.doc.state.objects[0].size;
+        let r0 = ed.doc.state.objects[0].text_area().unwrap();
+        let br = corner(&ed, 1, 1);
+        press_drag(&mut ed, br, (br.0 + r0.w, br.1 + r0.h));
+        let o = &ed.doc.state.objects[0];
+        assert!((o.size / size - 2.0).abs() < 0.05, "twice the size: {size} → {}", o.size);
+        let r = o.text_area().unwrap();
+        assert!((r.x - r0.x).abs() < 0.5 && (r.y - r0.y).abs() < 0.5, "top-left held: {r0:?} → {r:?}");
+        assert_eq!(ed.doc.state.objects.len(), 1, "dragging a corner writes no new text");
+
+        ed.undo(false);
+        assert_eq!(ed.doc.state.objects[0].size, size, "undo scales it back");
+    }
+
+    #[test]
+    fn a_turned_text_scales_round_its_held_corner() {
+        let mut ed = hello();
+        ed.doc.state.objects[0].angle = 90.0;
+        let o = &ed.doc.state.objects[0];
+        let r0 = o.text_area().unwrap();
+        let held = o.world((r0.x, r0.y));
+        let br = corner(&ed, 1, 1);
+        // Turned a quarter, the text's bottom-right points down and left.
+        press_drag(&mut ed, br, (br.0 - r0.h, br.1 + r0.w));
+        let o = &ed.doc.state.objects[0];
+        let r = o.text_area().unwrap();
+        let now = o.world((r.x, r.y));
+        assert!(o.size > 40.0, "grew: {}", o.size);
+        assert!((now.0 - held.0).abs() < 0.5 && (now.1 - held.1).abs() < 0.5, "{held:?} → {now:?}");
+    }
+}
+
+mod hints {
+    use super::*;
+    use crate::ui::Keysym;
+
+    #[test]
+    fn the_hint_follows_the_tool_the_mark_and_the_typing() {
+        let mut ed = editor();
+        assert!(Tool::ALL.iter().all(|t| !t.hint().is_empty()), "every tool has a hint");
+        ed.set_tool(Tool::Arrow);
+        assert!(ed.hint_now().is_some_and(|(t, a)| t.contains("45°") && a == 1.0), "the arrow tool's hint, fully shown");
+        press_drag(&mut ed, (50.0, 50.0), (150.0, 90.0));
+        let (t, _) = ed.hint_now().unwrap();
+        assert!(t.contains("Esc: let go") && !t.contains("turn"), "an arrow just drawn: {t}");
+        ed.set_tool(Tool::Rect);
+        press_drag(&mut ed, (50.0, 150.0), (150.0, 190.0));
+        assert!(ed.hint_now().unwrap().0.contains("turn"), "a rectangle turns");
+        ed.set_tool(Tool::Text);
+        click(&mut ed, (250.0, 100.0));
+        assert!(ed.hint_now().unwrap().0.contains("Ctrl+Enter"), "typing");
+    }
+
+    #[test]
+    fn hints_fade_and_can_be_called_back_even_when_off() {
+        let mut ed = editor();
+        ed.set_tool(Tool::Crop);
+        assert!(ed.hint_now().is_some());
+        ed.hint.as_mut().unwrap().1 -= HINT_FOR - HINT_FADE / 2;
+        let (_, a) = ed.hint_now().unwrap();
+        assert!((a - 0.5).abs() < 0.05, "half faded: {a}");
+        ed.hint.as_mut().unwrap().1 -= HINT_FADE;
+        assert!(ed.hint_now().is_none(), "gone");
+
+        ed.hints = false;
+        ed.set_tool(Tool::Pencil);
+        assert!(ed.hint_now().is_none(), "off: no hint by itself");
+        ed.key(Keysym::question, Some("?".into()), Mods::default());
+        assert!(ed.hint_now().is_some_and(|(t, _)| t.contains("straight")), "? calls it back");
+    }
+}
+
+mod crop_applies {
+    use super::*;
+    use crate::ui::{Keysym, Scene, View};
+
+    /// The window's colour at image point `p`, as the user sees it.
+    fn seen(ed: &mut Editor, p: Pt) -> [u8; 4] {
+        let mut px = tiny_skia::Pixmap::new(1280, 860).unwrap();
+        ed.draw(&mut px.as_mut(), &View { scale: 1.0, size: (1280.0, 860.0), ..View::default() });
+        let (x, y) = ed.to_scene(p);
+        let c = px.pixel(x as u32, y as u32).unwrap().demultiply();
+        [c.red(), c.green(), c.blue(), c.alpha()]
+    }
+
+    fn white_editor() -> Editor {
+        let _ = editor(); // settings go to the private folder
+        let mut img = tiny_skia::Pixmap::new(400, 300).unwrap();
+        img.fill(tiny_skia::Color::WHITE);
+        let mut ed = Editor::new(img, 1.0, None, &crate::config::Config::default());
+        ed.resized(1280.0, 860.0);
+        ed
+    }
+
+    #[test]
+    fn enter_applies_the_crop_and_returns_to_the_tool_before() {
+        let mut ed = white_editor();
+        ed.set_tool(Tool::Arrow);
+        ed.set_tool(Tool::Crop);
+        press_drag(&mut ed, (100.0, 50.0), (300.0, 250.0));
+        let white = [255, 255, 255, 255];
+        let bg = crate::ui::paint::WINDOW_BG.to_color_u8();
+        let bg = [bg.red(), bg.green(), bg.blue(), 255];
+        let dimmed = seen(&mut ed, (50.0, 150.0));
+        assert!(dimmed != bg && dimmed != white, "while cropping, outside the crop is dimmed: {dimmed:?}");
+
+        ed.key(Keysym::Return, None, Mods::default());
+        assert_eq!(ed.tool, Tool::Arrow, "back to the arrow tool");
+        assert_eq!(ed.doc.state.crop.map(|c| (c.w, c.h)), Some((200.0, 200.0)), "the crop stays");
+        assert_eq!(seen(&mut ed, (50.0, 150.0)), bg, "outside the crop: hidden");
+        assert_eq!(seen(&mut ed, (200.0, 150.0)), white);
+        let (c, a) = (ed.to_scene((200.0, 150.0)), ed.canvas_area().center());
+        assert!((c.0 - a.0).abs() < 1.0 && (c.1 - a.1).abs() < 1.0, "the view centres the crop");
+
+        ed.set_tool(Tool::Crop);
+        assert_eq!(seen(&mut ed, (50.0, 150.0)), dimmed, "the crop tool shows it all again");
     }
 }

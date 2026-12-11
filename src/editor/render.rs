@@ -11,12 +11,14 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use tiny_skia::{FilterQuality, Pixmap, PixmapMut, PixmapPaint, Transform};
+use tiny_skia::{FilterQuality, Paint, Pattern, Pixmap, PixmapMut, SpreadMode, Transform};
 
-use super::doc::Pt;
+use super::canvas;
+use super::doc::{Object, Pt};
 use super::tool::Tool;
 use super::toolbar::Status;
 use super::{Drag, Editor};
+use crate::config::Expand;
 use crate::geom::Rect;
 use crate::ui::View;
 use crate::ui::paint::{self, rgba};
@@ -37,6 +39,12 @@ pub(super) struct Shown {
     pub caret: bool,
     pub tooltip: bool,
     pub toast: bool,
+    /// The hint's opacity in tenths, so a fade repaints a step at a time.
+    pub hint: u8,
+}
+
+pub(super) fn hint_level(alpha: Option<f32>) -> u8 {
+    alpha.map_or(0, |a| (a * 10.0).round() as u8)
 }
 
 fn key(parts: impl Hash) -> u64 {
@@ -61,19 +69,30 @@ impl Editor {
         let k = view.scale as f32;
         let t = Transform::from_translate(-view.origin.0 as f32, -view.origin.1 as f32).post_scale(k, k);
         let it = self.image_transform().post_concat(t);
-        let backdrop_key = key(((px.width(), px.height()), [it.sx, it.kx, it.ky, it.sy, it.tx, it.ty].map(f32::to_bits)));
+        let framed = self.framed();
+        let backdrop_key =
+            key(((px.width(), px.height()), [it.sx, it.kx, it.ky, it.sy, it.tx, it.ty].map(f32::to_bits), [framed.x, framed.y, framed.w, framed.h].map(f64::to_bits)));
         if self.cache.backdrop.as_ref().is_none_or(|(k, _)| *k != backdrop_key) {
             self.cache.backdrop = self.render_backdrop(px.width(), px.height(), view.scale, t, it).map(|b| (backdrop_key, b));
         }
         let Some((_, backdrop)) = &self.cache.backdrop else { return };
 
+        let (canvas, img) = (self.doc.canvas(), self.doc.image_rect());
         let split = self.first_live();
         let mut h = DefaultHasher::new();
         backdrop_key.hash(&mut h);
+        [canvas.x, canvas.y, canvas.w, canvas.h].map(f64::to_bits).hash(&mut h);
+        self.doc.state.expand.hash(&mut h);
         self.doc.state.objects[..split].iter().for_each(|o| o.fingerprint(&mut h));
         let marks_key = h.finish();
         if self.cache.marks.as_ref().is_none_or(|(k, _)| *k != marks_key) {
             let mut marks = backdrop.clone();
+            if canvas::grown(canvas, img) {
+                match self.doc.state.expand {
+                    Expand::Edge => canvas::paint_edges(&mut marks.as_mut(), canvas, img, self.doc.edges(), it),
+                    Expand::Transparent => canvas::paint_checker(&mut marks.as_mut(), canvas, img, it),
+                }
+            }
             for o in &self.doc.state.objects[..split] {
                 o.render(&mut marks.as_mut(), it, self.doc.base());
             }
@@ -89,6 +108,15 @@ impl Editor {
         if let Some(d) = &self.draft {
             d.render(px, it, self.doc.base());
         }
+        // Marks show only where the copy will have them: on the canvas, and
+        // while cropping on the whole screenshot too (the crop dims the rest).
+        let device = |r: Rect| {
+            let (x0, y0) = (it.sx as f64 * r.x + it.tx as f64, it.sy as f64 * r.y + it.ty as f64);
+            let (x1, y1) = (it.sx as f64 * r.right() + it.tx as f64, it.sy as f64 * r.bottom() + it.ty as f64);
+            [x0, y0, x1, y1].map(|v| v.round() as i32)
+        };
+        let keep = if self.tool == Tool::Crop { vec![device(img), device(canvas)] } else { vec![device(canvas)] };
+        canvas::restore_outside(px, backdrop, &keep);
         if let Drag::CloneSource { r, .. } = self.drag {
             self.draw_outline(px, r, t);
             self.size_pill(px, r, t);
@@ -115,6 +143,11 @@ impl Editor {
         };
         self.toolbar.draw(px, t, &st, self.hover);
         let tooltip = self.tooltip_on();
+        let hint = self.hint_now();
+        // A tooltip and the emoji chooser say more than the hint, and stand where it would.
+        if let Some((text, alpha)) = hint.as_ref().filter(|_| !tooltip && self.emoji_grid.is_none()) {
+            self.draw_hint(px, text, *alpha, t);
+        }
         if tooltip
             && let Some(item) = self.hover
             && let Some((_, r)) = self.toolbar.item_at(self.mouse.0, self.mouse.1, st.options.as_ref().map(|o| o.bar()))
@@ -141,14 +174,42 @@ impl Editor {
         if let Some((msg, _)) = &self.toast {
             paint::pill(px, msg, (self.win.0 / 2.0) as f32, 14.0, 13.0, t);
         }
-        self.cache.shown = Shown { caret, tooltip, toast: self.toast.is_some() };
+        self.cache.shown = Shown { caret, tooltip, toast: self.toast.is_some(), hint: hint_level(hint.map(|(_, a)| a)) };
+    }
+
+    /// Faded text just above the toolbar, on a soft band so any screenshot
+    /// behind it stays readable; two lines if one does not fit.
+    fn draw_hint(&self, px: &mut PixmapMut, text: &str, alpha: f32, t: Transform) {
+        use crate::ui::text::{self, Weight};
+        const SIZE: f32 = 14.0;
+        let room = (self.win.0 - 40.0) as f32;
+        let lines: Vec<String> = if text::width(text, SIZE, Weight::Regular) <= room {
+            vec![text.into()]
+        } else {
+            let parts: Vec<&str> = text.split("  ·  ").collect();
+            let half = parts.len().div_ceil(2);
+            vec![parts[..half].join("  ·  "), parts[half..].join("  ·  ")]
+        };
+        let lh = text::line_height(SIZE);
+        let w = lines.iter().map(|l| text::width(l, SIZE, Weight::Regular)).fold(0.0, f32::max) + 24.0;
+        let h = lh * lines.len() as f32 + 10.0;
+        let bar = self.toolbar.bounds();
+        let (cx, y) = (bar.center().0 as f32, bar.y as f32 - 10.0 - h);
+        paint::fill(px, paint::rrect(cx - w / 2.0, y, w, h, 8.0), rgba(10, 10, 14, (alpha * 205.0) as u8), t);
+        for (i, l) in lines.iter().enumerate() {
+            let lw = text::width(l, SIZE, Weight::Regular);
+            paint::label(px, l, cx - lw / 2.0, y + 5.0 + lh * i as f32, SIZE, Weight::Regular, paint::with_alpha(paint::TEXT, alpha * 0.8), t);
+        }
     }
 
     fn render_backdrop(&self, w: u32, h: u32, scale: f64, t: Transform, it: Transform) -> Option<Pixmap> {
         let mut b = Pixmap::new(w, h)?;
         let mut px = b.as_mut();
         px.fill(paint::WINDOW_BG);
-        let img = self.rect_to_scene(self.doc.image_rect());
+        // What shows: the canvas, or while cropping the whole screenshot. The
+        // shadow lies under it, and the screenshot shows only inside it.
+        let shown = if self.tool == Tool::Crop { self.doc.image_rect() } else { self.doc.canvas() };
+        let img = self.rect_to_scene(shown);
         for i in 1..=5 {
             let d = i as f32 * 2.0;
             let (x, y, w, h) = (img.x as f32 - d, img.y as f32 - d + 3.0, img.w as f32 + 2.0 * d, img.h as f32 + 2.0 * d);
@@ -156,7 +217,10 @@ impl Editor {
         }
         let pixel_peeping = self.view_scale() * scale >= 2.0;
         let quality = if pixel_peeping { FilterQuality::Nearest } else { FilterQuality::Bicubic };
-        px.draw_pixmap(0, 0, self.doc.base().as_ref(), &PixmapPaint { quality, ..Default::default() }, it, None);
+        if let Some(r) = shown.intersect(&self.doc.image_rect()).and_then(Rect::to_skia) {
+            let shader = Pattern::new(self.doc.base().as_ref(), SpreadMode::Pad, quality, 1.0, Transform::identity());
+            px.fill_rect(r, &Paint { shader, anti_alias: false, ..Paint::default() }, it, None);
+        }
         Some(b)
     }
 
@@ -176,34 +240,46 @@ impl Editor {
         paint::pill(px, &label, s.center().0 as f32, (s.y - 34.0).max(4.0) as f32, 12.0, t);
     }
 
+    /// `t` turned with `o`, for drawing in scene px round it.
+    fn turned(&self, o: &Object, t: Transform) -> Transform {
+        let (cx, cy) = self.to_scene(o.pivot());
+        t.pre_rotate_at(o.angle as f32, cx as f32, cy as f32)
+    }
+
     fn draw_selection(&self, px: &mut PixmapMut, t: Transform) {
         if let Some(o) = self.selected_obj()
             && o.shape.outlined_when_selected()
         {
-            self.draw_outline(px, o.bounds(), t);
+            self.draw_outline(px, o.local_bounds(), self.turned(o, t));
         }
         // Bottom-most first, so the topmost handle is drawn on top.
         for i in self.with_handles().into_iter().rev() {
-            for (_, hp) in self.doc.state.objects[i].handles() {
+            for (_, hp) in self.handles_of(i) {
                 draw_handle(px, self.to_scene(hp), t);
             }
         }
     }
 
     fn draw_crop(&self, px: &mut PixmapMut, t: Transform) {
-        let Some(c) = self.doc.state.crop else { return };
+        // Out of the crop tool the crop is applied: the view shows only the canvas.
+        if self.doc.state.crop.is_none() || self.tool != Tool::Crop {
+            return;
+        }
+        let c = self.doc.canvas();
         let img = self.rect_to_scene(self.doc.image_rect());
         let cs = self.rect_to_scene(c);
         let shade = rgba(10, 10, 14, 170);
+        // The screenshot outside the crop; the crop may reach past it.
         for r in [
             Rect::new(img.x, img.y, img.w, cs.y - img.y),
             Rect::new(img.x, cs.bottom(), img.w, img.bottom() - cs.bottom()),
             Rect::new(img.x, cs.y, cs.x - img.x, cs.h),
             Rect::new(cs.right(), cs.y, img.right() - cs.right(), cs.h),
-        ] {
-            if r.w > 0.0 && r.h > 0.0 {
-                paint::fill(px, paint::rrect(r.x as f32, r.y as f32, r.w as f32, r.h as f32, 0.0), shade, t);
-            }
+        ]
+        .into_iter()
+        .filter_map(|r| r.intersect(&img))
+        {
+            paint::fill(px, paint::rrect(r.x as f32, r.y as f32, r.w as f32, r.h as f32, 0.0), shade, t);
         }
         paint::stroke(px, paint::rrect(cs.x as f32, cs.y as f32, cs.w as f32, cs.h as f32, 0.0), paint::WHITE, 1.5, t);
         if self.tool == Tool::Crop {
@@ -227,8 +303,10 @@ impl Editor {
         let lh = text::line_height(size as f32) as f64;
         let x = pos.0 + text::width(last, size as f32, face) as f64 + size * 0.05;
         let baseline = pos.1 + text::ascent(size as f32, face) as f64 + lh * (lines - 1.0);
-        let b = o.bounds();
-        let r = self.rect_to_scene(Rect::from_points((b.x, b.y), (b.right().max(x), b.bottom()))).inflate(6.0);
+        // Box and caret turn with the text.
+        let t = self.turned(o, t);
+        let b = o.local_bounds();
+        let r = self.rect_to_scene(Rect::from_points((b.x, b.y), (b.right().max(x), b.bottom()))).inflate(TEXT_BOX_PAD);
         paint::stroke(px, paint::rrect(r.x as f32, r.y as f32, r.w as f32, r.h as f32, 4.0), paint::with_alpha(paint::ACCENT, 0.8), 1.0, t);
         if caret {
             let (up, down) = text::caret_span(size as f32, face);
@@ -239,6 +317,10 @@ impl Editor {
         }
     }
 }
+
+/// How far (logical px) the box round the text being typed stands off its
+/// letters; a text's corner handles sit on it.
+pub(super) const TEXT_BOX_PAD: f64 = 6.0;
 
 fn draw_handle(px: &mut PixmapMut, (x, y): Pt, t: Transform) {
     let c = paint::circle(x as f32, y as f32, HANDLE_R as f32);
@@ -310,6 +392,6 @@ mod tests {
         assert!(matches!(o[0].shape, crate::editor::doc::Shape::Image { .. }));
         assert_eq!(ed.selected, Some(0), "a fresh clone is selected, ready to drag");
         drag(&mut ed, 'r', (100.0, 300.0), (200.0, 350.0));
-        assert_eq!(ed.selected, None, "a fresh mark is not selected");
+        assert_eq!(ed.selected, Some(1), "a fresh mark is selected too");
     }
 }
