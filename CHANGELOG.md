@@ -8,6 +8,8 @@ release (0.x.0) may change command-line flags or settings keys; patch releases
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-11
+
 ### Added
 
 - The crop can reach past the screenshot to make the canvas larger. Each new
@@ -18,9 +20,10 @@ release (0.x.0) may change command-line flags or settings keys; patch releases
   above them when selected; Shift turns in 15° steps, and a double-click on
   the handle stands the object straight.
 - Selected text has corner handles that resize it, as well as the wheel.
-- A faded hint above the toolbar tells what the tool in hand can do; it
-  fades after a few seconds, `?` or F1 shows it again, and `hints = false`
-  turns it off.
+- A faded hint above the toolbar tells what the tool in hand can do. It
+  shows again after each click, drag or wheel step, fades after a few
+  seconds and hides during a drag. `?` or F1 shows it again, and
+  `hints = false` turns it off.
 
 ### Changed
 
@@ -59,5 +62,6 @@ First public release.
 - One static x86_64 Linux binary with no runtime library requirements.
 - Released under the MIT licence.
 
-[Unreleased]: https://github.com/msdavid/waytorch/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/msdavid/waytorch/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/msdavid/waytorch/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/msdavid/waytorch/releases/tag/v0.1.0
