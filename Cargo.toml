@@ -32,7 +32,7 @@ wl-clipboard-rs = "0.9"
 xkeysym = "0.2"
 zbus = { version = "6", default-features = false, features = ["default-rt", "proxy"] }
 zune-jpeg = "0.5.15"
-resvg = { version = "0.50", default-features = false, features = ["text"] }
+resvg = { version = "0.51", default-features = false, features = ["text"] }
 fontdb = { version = "0.24", default-features = false, features = ["std", "fs", "memmap", "fontconfig"] }
 jpeg-encoder = "0.7.1"
 
